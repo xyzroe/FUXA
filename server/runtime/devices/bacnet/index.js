@@ -1,5 +1,10 @@
 /**
  * BACnet Client Driver
+ *
+ * - one UDP socket per interface:port shared by every FUXA BACnet device (transport-hub.js)
+ * - discovery targeted to the configured device ids (discovery.js)
+ * - polling and object names through batched ReadPropertyMultiple (rpm-reader.js)
+ * - short rate-limited diagnostics (diagnostics.js, FUXA_BACNET_DEBUG=1 for per-request lines)
  */
 
 'use strict';
@@ -7,6 +12,15 @@ var bacnet;
 const utils = require('../../utils');
 const deviceUtils = require('../device-utils');
 const bacnetSeg = require('./segmentation');
+const transportHub = require('./transport-hub');
+const discovery = require('./discovery');
+const rpm = require('./rpm-reader');
+const diagnostics = require('./diagnostics');
+
+const PROP_PRESENT_VALUE = 85;
+const PROP_OBJECT_NAME = 77;
+const OBJECT_TYPE_DEVICE = 8;
+const HUB_LOG_INTERVAL_MS = 60000;
 
 function BACNETclient(_data, _logger, _events, _runtime) {
 
@@ -14,25 +28,31 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     var data = _data;                   // Current Device data { id, name, tags, enabled, ... }
     var logger = _logger;               // Logger
     var working = false;                // Working flag to manage overloading polling and connection
+    var browsing = false;               // Browse has its own lock so polling continues
     var connected = false;              // Connected flag
     var lastStatus = '';                // Last Device status
     var events = _events;               // Events to commit change to runtime
     var client = null;
+    var generation = 0;                 // Connect attempt generation, late callbacks of old attempts are ignored
+    var pendingDiscovery = null;        // Running discovery (cancelled on disconnect)
+    var hubKey = null;                  // interface:port of the shared transport, null when the old path is used
+    var lastHubLog = 0;
+    var apduTimeout = 6000;
 
     var varsValue = {};                 // Signale to send to frontend { id, type, value }
     var requestItemsMap = {};           // Map of request (JSON, CSV, XML, ...) {key: item path, value: tag}
-    var objectsMapToRead = {};
-    // var getProperty = null;             // Function to ask property
-    var lastTimestampValue;             // Last Timestamp of asked values
+    var objectsMapToRead = {};          // deviceId -> [{type, instance}]
+    var lastTimestampValue;             // Last Timestamp of real values read
     var overloading = 0;                // Overloading counter to mange the break connection
 
-    var devices = {};                   // Devices found { id, maxApdu, segmentation, vendorId }
-    var rpmErrorByDevice = {};          // Track RPM error state per device to reduce log noise
+    var devices = {};                   // Devices found { id, maxApdu, segmentation, vendorId, address }
     // Many BACnet devices accept only a few concurrent transactions: limit requests per device address
     const MAX_INFLIGHT_PER_DEVICE = Math.max(1, parseInt(_data && _data.property && _data.property.maxInFlight) || 2);
+    const MAX_OBJECTS_PER_REQUEST = Math.max(1, parseInt(_data && _data.property && _data.property.maxObjectsPerRequest) || rpm.DEFAULT_MAX_OBJECTS);
     const RETRY_ATTEMPTS = 3;
     const RETRY_DELAY_MS = 300;
     var deviceLimiter = bacnetSeg.createKeyedLimiter(MAX_INFLIGHT_PER_DEVICE);
+    var diag = diagnostics.createDiagnostics({ name: (_data && _data.name) || 'bacnet', logger: _logger });
     var _limitKey = function (address) {
         if (!address) return '?';
         if (typeof address === 'string') return address;
@@ -44,180 +64,195 @@ function BACNETclient(_data, _logger, _events, _runtime) {
      */
     this.connect = function () {
         return new Promise(function (resolve, reject) {
-            if (data.property) {
-                try {
-                    if (_checkWorking(true)) {
-                        logger.info(`'${data.name}' try to open BACnet`, true);
-                        _connect().then( res => {
-                            logger.info(`'${data.name}' connected!`, true);
-                            _emitStatus('connect-ok');
-                            connected = true;
-                            resolve();
-                            _checkWorking(false);
-                        }, reason => {
-                            logger.error(`'${data.name}' connect failed! ${reason}`);
-                            _emitStatus('connect-error');
-                            _clearVarsValue();
-                            reject();
-                            _checkWorking(false);
-                            client.close();
-                            client = null;
-                        });
-                    } else {
-                        reject();
-                    }
-                } catch (err) {
-                    logger.error(`'${data.name}' try to connect error! ${err}`);
-                    _emitStatus('connect-error');
-                    _clearVarsValue();
-                    reject();
-                    _checkWorking(false);
-                }
-
-            } else {
-                    logger.error(`'${data.name}' missing connection data!`);
+            if (!data.property) {
+                logger.error(`'${data.name}' missing connection data!`);
                 _emitStatus('connect-failed');
                 _clearVarsValue();
-                reject();
+                reject(new Error('missing connection data'));
+                return;
             }
+            if (!_checkWorking(true)) {
+                reject(new Error('busy'));
+                return;
+            }
+            const gen = ++generation;
+            logger.info(`'${data.name}' try to open BACnet`, true);
+            _connect(gen).then(() => {
+                if (gen !== generation) {
+                    reject(new Error('cancelled'));
+                    return;
+                }
+                logger.info(`'${data.name}' connected!`, true);
+                connected = true;
+                _emitStatus('connect-ok');
+                _checkWorking(false);
+                resolve();
+            }, reason => {
+                if (gen !== generation) {
+                    reject(reason instanceof Error ? reason : new Error(String(reason)));
+                    return;
+                }
+                logger.error(`'${data.name}' connect failed! ${reason && reason.message ? reason.message : reason}`);
+                _closeClient();
+                _emitStatus('connect-error');
+                _clearVarsValue();
+                _checkWorking(false);
+                reject(reason instanceof Error ? reason : new Error(String(reason)));
+            });
         });
     }
 
     /**
-     * Disconnect the BACnet client
+     * Disconnect the BACnet client (also during connect)
      */
     this.disconnect = function () {
-        return new Promise(function (resolve, reject) {
+        return new Promise(function (resolve) {
+            generation++;
             try {
-                if (client && connected) {
-                    client.close();
-                    client = null;
-                }
-                resolve(true);
+                _closeClient();
             } catch (err) {
-                if (err) {
-                    logger.error(`'${data.name}' disconnect failure! ${err}`);
-                }
-                reject();
+                logger.error(`'${data.name}' disconnect failure! ${err}`);
             }
             connected = false;
-            _checkWorking(false);
+            working = false;
+            overloading = 0;
             _emitStatus('connect-off');
             _clearVarsValue();
+            resolve(true);
         });
     }
 
     /**
-     * Browse Devices Objects, read the objects of gived device
+     * Browse Devices Objects, read the objects of gived device. Always settles.
      */
     this.browse = function (node) {
         return new Promise(function (resolve, reject) {
             if (!node) {
-                _askName(Object.values(devices)).then(res => {
-                    resolve(Object.values(devices));
-                });
+                _askName(Object.values(devices)).then(() => resolve(Object.values(devices)),
+                    () => resolve(Object.values(devices)));
             } else if (node.id) {
-                if (_checkWorking(true)) {
-                    try {
-                        if (node.parent) {      // BACnet object => read property
-                            _checkWorking(false);
-                        } else {                // BACnet device => read object list
-                            _readObjectList(node.id).then(result => {
-                                resolve(result);
-                                _checkWorking(false);
-                            }, err => {
-                                reject();
-                                _checkWorking(false);
-                            });
-                        }
-                    } catch (err) {
-                        if (err) {
-                            logger.error(`'${data.name}' browse failure! ${err}`);
-                        }
-                        reject();
-                        _checkWorking(false);
-                    }
+                if (node.parent) {      // BACnet object => nothing to expand
+                    resolve([]);
+                    return;
                 }
+                if (browsing) {
+                    reject(new Error('browse already running'));
+                    return;
+                }
+                browsing = true;
+                _readObjectList(node.id).then(result => {
+                    browsing = false;
+                    resolve(result);
+                }, err => {
+                    browsing = false;
+                    logger.error(`'${data.name}' browse failure! ${err}`);
+                    reject(err);
+                });
             } else {
-                reject();
-                _checkWorking(false);
+                reject(new Error('invalid browse node'));
             }
         });
     }
 
-    // Next function wraps the API client.readPropertyMultiple call into a Promise
-    // and handles the callbacks with resolve and reject.
-    // https://stackoverflow.com/questions/5010288/how-to-make-a-function-wait-until-a-callback-has-been-called-using-node-js
+    // Wraps client.readPropertyMultiple (through the per-device limiter) into a Promise.
     this.apiFunctionWrapper = function (deviceAddress, requestArray) {
-        return new Promise((resolve, reject) => {
-            deviceLimiter(_limitKey(deviceAddress), () => new Promise((res, rej) => {
-                client.readPropertyMultiple(deviceAddress, requestArray, (err, value) => err ? rej(err) : res(value));
-            })).then(resolve, reject);
-        });
+        return deviceLimiter(_limitKey(deviceAddress), () => new Promise((res, rej) => {
+            if (!client) return rej(new Error('not connected'));
+            const t0 = Date.now();
+            client.readPropertyMultiple(deviceAddress, requestArray, (err, value) => {
+                diag.request({ peer: _limitKey(deviceAddress), service: 'readPropertyMultiple', batch: requestArray.length, elapsedMs: Date.now() - t0, code: err ? String(err.message || err) : 'ok' });
+                err ? rej(err) : res(value);
+            });
+        }));
     }
 
     /**
-     * Take the current Objects (Tags) value (only changed), Reset the change flag, Emit Tags value
-     * Save DAQ value
+     * Read the tags of every device (batched, devices in parallel), emit values, save DAQ
      */
     this.polling = async function () {
-        if (_checkWorking(true)) {
-            for (var deviceId in objectsMapToRead) {
-                try {
-                    const deviceAddress = _getDeviceAddress(devices[deviceId]);
-                    //wrap the client.readPropertyMultiple in a promise so the callback can be awaited
-                    const value = await this.apiFunctionWrapper(deviceAddress, objectsMapToRead[deviceId]);
-                    if (rpmErrorByDevice[deviceId]) {
-                        logger.info(`'${data.name}' readPropertyMultiple recovered`, true);
-                        rpmErrorByDevice[deviceId] = false;
-                    }
-
-                    if (!(value && value.values && value.values[0] && value.values[0].values)) {
-                        logger.error(`'${data.name}' readPropertyMultiple error! unknow`);
-                    } else if (value.values && value.values.length) {
-                        let result = [];
-                        value.values.forEach(bacData => {
-                            if (bacData.objectId && bacData.values && bacData.values[0].id === bacnet.enum.PropertyIdentifier.PRESENT_VALUE) {
-                                let address = _formatId(bacData.objectId.type, bacData.objectId.instance);
-                                if (bacData.values[0].value && bacData.values[0].value.type === bacnet.enum.ApplicationTag.ERROR ||
-                                    bacData.values[0].value.length > 0 && bacData.values[0].value[0].type === bacnet.enum.ApplicationTag.ERROR ) {
-                                        logger.error(`'${data.name}' readPropertyMultiple error! errorClass: ${bacData.values[0].value[0].value.errorClass}, errorCode: ${bacData.values[0].value[0].value.errorCode}`);
-                                } else {
-                                    result.push({
-                                        address: address,
-                                        rawValue: bacData.values[0].value[0].value,
-                                        type: bacData.objectId.type
-                                    });
-                                }
-                            }
-                        });
-                        if (result.length) {
-                            let varsValueChanged = await _updateVarsValue(deviceId, result);
-                            lastTimestampValue = new Date().getTime();
-                            _emitValues(varsValue);
-                            if (this.addDaq && !utils.isEmptyObject(varsValueChanged)) {
-                                this.addDaq(varsValueChanged, data.name, data.id);
-                            }
-                        }
-                    }
-                    if (lastStatus !== 'connect-ok') {
-                        _emitStatus('connect-ok');
-                    }
-                } catch (err) {
-                    if (err) {
-                        if (!rpmErrorByDevice[deviceId]) {
-                            logger.error(`'${data.name}' readPropertyMultiple error! ${err}`);
-                            rpmErrorByDevice[deviceId] = true;
-                        }
-                    }
+        if (!_checkWorking(true)) {
+            diag.cycle({ skipped: true });
+            _emitStatus('connect-busy');
+            return;
+        }
+        const gen = generation;
+        try {
+            const ids = Object.keys(objectsMapToRead);
+            const results = await Promise.all(ids.map(id => _pollDevice(id, gen)));
+            if (gen !== generation) return;
+            let anyValues = false;
+            for (const r of results) {
+                if (!r || !r.result.length) continue;
+                anyValues = true;
+                let varsValueChanged = await _updateVarsValue(r.deviceId, r.result);
+                if (this.addDaq && !utils.isEmptyObject(varsValueChanged)) {
+                    this.addDaq(varsValueChanged, data.name, data.id);
                 }
             }
-            _checkWorking(false);
-        } else {
-            _emitStatus('connect-busy');
+            if (anyValues) {
+                lastTimestampValue = new Date().getTime();
+                _emitValues(varsValue);
+                if (lastStatus !== 'connect-ok') {
+                    _emitStatus('connect-ok');
+                }
+            }
+            _logHubStats();
+        } catch (err) {
+            logger.error(`'${data.name}' polling error! ${err}`);
+        } finally {
+            if (gen === generation) _checkWorking(false);
         }
-
     }
+
+    var _pollDevice = async function (deviceId, gen) {
+        const device = devices[deviceId];
+        const address = device ? _getDeviceAddress(device) : null;
+        const objects = objectsMapToRead[deviceId] || [];
+        if (!address || !objects.length || !client) {
+            if (objects.length) diag.error('unknown-device', { peer: `device ${deviceId}`, detail: 'not discovered, not polled' });
+            return null;
+        }
+        const t0 = Date.now();
+        const replyTimes = [];
+        const out = await rpm.readAll({
+            objects,
+            propertyId: PROP_PRESENT_VALUE,
+            device,
+            apduTimeout,
+            concurrency: MAX_INFLIGHT_PER_DEVICE,
+            logger,
+            request: (batch) => {
+                const t = Date.now();
+                return this_.apiFunctionWrapper(address, batch.map(o => ({ objectId: { type: o.type, instance: o.instance }, properties: [{ id: PROP_PRESENT_VALUE }] })))
+                    .then(v => { replyTimes.push(Date.now() - t); return v; });
+            },
+            readOne: (obj) => _readPropertyResponse(address, obj, PROP_PRESENT_VALUE).then(v => {
+                if (!v || !Array.isArray(v.values)) throw new Error('INVALID_DECODING: malformed ReadProperty reply');
+                return v.values;
+            })
+        });
+        if (gen !== generation) return null;
+        const result = [];
+        for (const v of out.values) {
+            const val = v.value;
+            const first = Array.isArray(val) ? val[0] : val;
+            const raw = first && typeof first === 'object' && 'value' in first ? first.value : first;
+            result.push({ address: _formatId(v.objectId.type, v.objectId.instance), rawValue: raw, type: v.objectId.type });
+        }
+        if (out.errors.length) {
+            const e = out.errors[0];
+            diag.error('read', { peer: _limitKey(address), service: 'readPropertyMultiple', code: String(e.error).slice(0, 60), detail: `${out.errors.length}/${objects.length} objects failed, first ${e.objectId.type}:${e.objectId.instance}` });
+        }
+        const failedBatches = out.values.length ? (out.errors.length ? 1 : 0) : (out.errors.length ? out.stats.batches : 0);
+        diag.cycle({
+            objects: objects.length, batches: out.stats.batches, largestRequest: out.stats.maxBatch,
+            values: out.values.length, errors: out.errors.length, durationMs: Date.now() - t0,
+            okBatches: Math.max(0, out.stats.batches - failedBatches), failedBatches, timeouts: out.stats.timeouts,
+            replyTimesMs: replyTimes, batchSize: device.rpmBatchSize || Math.min(MAX_OBJECTS_PER_REQUEST, objects.length)
+        });
+        return { deviceId, result };
+    }
+    var this_ = this;
 
     /**
      * Load Objects (Tags) to read by polling
@@ -238,7 +273,7 @@ function BACNETclient(_data, _logger, _events, _runtime) {
                 objectsMapToRead[deviceId] = [];
                 for (var tagId in requestItemsMap[deviceId]) {
                     let obj = _extractId(requestItemsMap[deviceId][tagId].address);
-                    objectsMapToRead[deviceId].push({objectId: {type: obj.type, instance: obj.instance}, properties: [{id: bacnet.enum.PropertyIdentifier.PRESENT_VALUE}]});
+                    objectsMapToRead[deviceId].push({ type: parseInt(obj.type), instance: parseInt(obj.instance) });
                 }
             }
             logger.info(`'${data.name}' data loaded (${count})`, true);
@@ -289,7 +324,13 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         if (data.tags[tagId]) {
             var obj = _extractId(data.tags[tagId].address);
             value = await deviceUtils.tagRawCalculator(value, data.tags[tagId], runtime);
-            return _writeProperty(_getDeviceAddress(devices[data.tags[tagId].memaddress]), obj, value).then(result => {
+            const device = devices[data.tags[tagId].memaddress];
+            const address = device ? _getDeviceAddress(device) : null;
+            if (!address) {
+                logger.error(`'${data.name}' _writeProperty error! device ${data.tags[tagId].memaddress} not discovered`);
+                return false;
+            }
+            return _writeProperty(address, obj, value).then(result => {
                 logger.info(`'${data.name}' setValue(${tagId}, ${result})`, true, true);
                 return true;
             }, reason => {
@@ -345,215 +386,227 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         }
     }
 
-    /**
-     * Connect the client to device
-     * Listening after broadcast query
-     * @param {*} callback
-     */
-    var _connect = function() {
-        return new Promise(function (resolve, reject) {
-            var ipInterface = data.property.address || '0.0.0.0';
-            if (data.property.address && data.property.address.indexOf(':') !== -1) {
-                ipInterface = data.property.address.substring(0, data.property.address.indexOf(':'));
-                var port = data.property.address.substring(data.property.address.indexOf(':') + 1);
-            }
-            var settings = {
-                interface: ipInterface,
-                port: parseInt(port) || 47808,
-                adpuTimeout: parseInt(data.property.adpuTimeout) || 6000
-            }
-            var tryExplicit = false;
-            if (data.property.broadcastAddress) {
-                settings['broadcastAddress'] = data.property.broadcastAddress || '0.0.0.255';
-                tryExplicit = settings['broadcastAddress'].indexOf('255') === -1;
-            }
+    var _closeClient = function () {
+        if (pendingDiscovery && typeof pendingDiscovery.cancel === 'function') {
+            try { pendingDiscovery.cancel(); } catch (e) { /* ignore */ }
+        }
+        pendingDiscovery = null;
+        const c = client;
+        client = null;
+        hubKey = null;
+        if (c) {
+            try { c.close(); } catch (err) { logger.warn(`'${data.name}' close failed: ${err}`); }
+        }
+    }
 
-            if (ipInterface !== '0.0.0.0' && utils.getNetworkInterfaces().indexOf(ipInterface) === -1) {
-                reject(`'${data.name}' selected interface don't exist!`);
-                return;
-            }
-            console.log(settings);
-            client = new bacnet(settings);
+    var _logHubStats = function () {
+        if (!hubKey) return;
+        const now = Date.now();
+        if (now - lastHubLog < HUB_LOG_INTERVAL_MS) return;
+        lastHubLog = now;
+        const st = transportHub.getStats()[hubKey];
+        if (st) diag.hub({ unmatchedBySource: st.unmatchedBySource, malformed: st.malformed, inFlight: st.pending });
+    }
+
+    var _libVersion = function () {
+        try { return require('node-bacnet/package.json').version; } catch (e) { return '?'; }
+    }
+
+    /**
+     * Connect the client to device: bind (shared transport), then discover the configured devices.
+     * @param {number} gen connect attempt generation
+     */
+    var _connect = async function (gen) {
+        var ipInterface = data.property.address || '0.0.0.0';
+        var port;
+        if (data.property.address && data.property.address.indexOf(':') !== -1) {
+            ipInterface = data.property.address.substring(0, data.property.address.indexOf(':'));
+            port = data.property.address.substring(data.property.address.indexOf(':') + 1);
+        }
+        // the project field is (historically) called adpuTimeout, node-bacnet expects apduTimeout
+        apduTimeout = parseInt(data.property.adpuTimeout) || parseInt(data.property.apduTimeout) || 6000;
+        var settings = {
+            interface: ipInterface,
+            port: parseInt(port) || 47808,
+            apduTimeout: apduTimeout
+        };
+        if (data.property.broadcastAddress) {
+            settings.broadcastAddress = data.property.broadcastAddress;
+        }
+        if (ipInterface !== '0.0.0.0' && utils.getNetworkInterfaces().indexOf(ipInterface) === -1) {
+            throw new Error(`'${data.name}' selected interface don't exist! (${ipInterface})`);
+        }
+
+        let transport = null;
+        if (data.property.sharedTransport !== false) {
             try {
-                if (bacnetSeg.patchSegmentation(client, { timeout: settings.adpuTimeout * 2 })) {
-                    logger.info(`'${data.name}' BACnet segmented-response handler installed`);
-                }
+                transport = transportHub.acquire({ interface: ipInterface, port: settings.port, broadcastAddress: settings.broadcastAddress, logger });
+                settings.transport = transport;
             } catch (err) {
-                logger.warn(`'${data.name}' BACnet segmentation patch failed: ${err}`);
+                logger.warn(`'${data.name}' shared transport unavailable, using own socket: ${err}`);
+                transport = null;
             }
-            //  let options = { maxSegments: bacnet.enum.MaxSegments.MAX_SEG2, maxAdpu: bacnet.enum.MaxAdpu.MAX_APDU1476 };
-            //  client.deviceCommunicationControl(ipAddress, 0, bacnet.enum.EnableDisable.DISABLE, (err, value) => {
-            //     console.log('value: ', value);
-            //   });
-             let tdelay = setTimeout(() => {
-                reject('timeout');
-            }, 5000);
-            devices = {};
-            try {
-                client.on('iAm', (device) => {
-                    if (device && device.payload &&  device.payload.deviceId && !devices[device.id]) {
-                        if (tdelay) {
-                            clearTimeout(tdelay);
-                        }
-                        device = {
-                            ...device.payload,
-                            ...device.header,
-                            id: device.payload.deviceId,
-                            name: 'DeviceId ' + device.payload.deviceId
-                        };
-                        devices[device.id] = device;
-                        resolve();
-                    }
-                });
-                client.whoIs();
-                if (tryExplicit) {
-                    setTimeout(() => {
-                        client.whoIs({deviceIPAddress: settings['broadcastAddress']});
-                    }, 2000);
-                }
-            } catch (err) {
-                reject(err);
-                if (tdelay) {
-                    clearTimeout(tdelay);
-                }
+        }
+        const c = new bacnet(settings);
+        if (transport) {
+            if (c._transport === transport) {
+                transportHub.attach(c, transport);
+                hubKey = transport._hub && transport._hub.key;
+            } else {
+                // client ignored the transport option (mock or other library): keep the old path
+                try { transport.close(); } catch (e) { /* ignore */ }
+                transport = null;
             }
+        }
+        if (typeof c.on === 'function') {
+            c.on('error', (err) => {
+                diag.error('transport', { peer: `${ipInterface}:${settings.port}`, code: err && (err.code || err.message) });
+            });
+        }
+        if (gen !== generation) {
+            try { c.close(); } catch (e) { /* ignore */ }
+            throw new Error('cancelled');
+        }
+        client = c;
+        const hubStats = hubKey ? transportHub.getStats()[hubKey] : null;
+        diag.start({ version: _libVersion(), apduTimeout, batchCap: MAX_OBJECTS_PER_REQUEST, maxInFlight: MAX_INFLIGHT_PER_DEVICE,
+            address: `${ipInterface}:${settings.port}`, sharedClients: hubStats ? hubStats.clients : 1 });
+        try {
+            if (bacnetSeg.patchSegmentation(c, { timeout: apduTimeout * 2 })) {
+                logger.info(`'${data.name}' BACnet segmented-response handler installed`);
+            }
+        } catch (err) {
+            logger.warn(`'${data.name}' BACnet segmentation patch failed: ${err}`);
+        }
+
+        const expectedIds = Object.keys(requestItemsMap).map(Number).filter(n => Number.isFinite(n));
+        diag.whoIs(settings.broadcastAddress);
+        const disc = discovery.discover(c, {
+            target: settings.broadcastAddress,
+            expectedIds,
+            timeoutMs: Math.max(5000, parseInt(data.property.discoveryTimeout) || 0),
+            readProperty: (addr, obj, prop) => _readPropertyResponse(addr, obj, prop)
         });
+        pendingDiscovery = disc;
+        let res;
+        try {
+            res = await disc;
+        } finally {
+            if (pendingDiscovery === disc) pendingDiscovery = null;
+        }
+        if (gen !== generation) throw new Error('cancelled');
+        devices = {};
+        for (const id of Object.keys(res.devices || {})) {
+            const d = res.devices[id];
+            devices[id] = Object.assign({}, d, { id: d.id !== undefined ? d.id : Number(id), name: d.name || ('DeviceId ' + id) });
+            diag.iAm({ address: d.address, deviceId: id, maxApdu: d.maxApdu, segmentation: d.segmentation, vendorId: d.vendorId, accepted: true, reason: d.probed ? 'probed' : undefined });
+        }
+        const perDevice = {};
+        Object.keys(objectsMapToRead).forEach(id => { perDevice[id] = objectsMapToRead[id].length; });
+        diag.tagCheck(perDevice, Object.keys(perDevice).filter(id => !devices[id]));
     }
 
     /**
      * Ask all devices name
      * @param {*} devices
      */
-    var _askName = function (devices) {
-        return new Promise(async function (resolve, reject) {
-            var readfnc = [];
-            if (devices.length) {
-                for (var index in devices) {
-                    var device = devices[index];
-                    try {
-                        let rp = await _readProperty(_getDeviceAddress(device), { type: bacnet.enum.ObjectType.DEVICE, instance: device.deviceId}, bacnet.enum.PropertyIdentifier.OBJECT_NAME);
-                        if (rp) {
-                            readfnc.push(rp);
-                        }
-                    } catch (err) {
-                        logger.error(`'${data.name}' _readProperty error! ${err}`);
-                    }
-                }
-                Promise.all(readfnc).then(results => {
-                    if (results) {
-                        for (var index in results) {
-                            var device = _getDevice(results[index].instance);
-                            if (device) {
-                                device.name = results[index].value;
-                                device.class = _getObjectClass(device.type);
-                            }
-                        }
-                    }
-                    resolve();
-                }, reason => {
-                    if (reason) {
-                        if (reason.stack) {
-                            logger.error(`'${data.name}' _askName error! ${reason.stack}`);
-                        } else if (reason.message) {
-                            logger.error(`'${data.name}' _askName error! ${reason.message}`);
-                        }
-                    } else {
-                        logger.error(`'${data.name}' _askName error! ${reason}`);
-                    }
-                    reject();
-                });
-            } else {
-                reject();
+    var _askName = async function (list) {
+        for (const device of list || []) {
+            const address = _getDeviceAddress(device);
+            if (!address) continue;
+            const rp = await _readProperty(address, { type: OBJECT_TYPE_DEVICE, instance: device.deviceId }, PROP_OBJECT_NAME);
+            if (rp) {
+                device.name = rp.value;
+                device.class = _getObjectClass(device.type);
             }
-        });
+        }
     }
 
     /**
-     * Read Objects list of device, in Device Object
+     * Read Objects list of device, in Device Object; names through batched RPM (fallback ReadProperty)
      * @param {*} instance
      */
-    var _readObjectList = function(instance) {
-        return new Promise(async function (resolve, reject) {
-            const address = _getDeviceAddress(devices[instance]);
-            const deviceObject = {type: bacnet.enum.ObjectType.DEVICE, instance: instance};
+    var _readObjectList = async function(instance) {
+        const device = devices[instance];
+        const address = device ? _getDeviceAddress(device) : null;
+        if (!address) {
+            throw new Error(`device ${instance} not discovered`);
+        }
+        const deviceObject = {type: OBJECT_TYPE_DEVICE, instance: parseInt(instance)};
+        let value;
+        try {
+            value = await bacnetSeg.withRetry(() => _readPropertyResponse(address, deviceObject,
+                bacnet.enum.PropertyIdentifier.OBJECT_LIST), 2, RETRY_DELAY_MS);
+        } catch (err) {
+            logger.warn(`'${data.name}' complete object-list read failed; retrying by array index: ${err}`);
             try {
-                let value;
-                try {
-                    value = await bacnetSeg.withRetry(() => _readPropertyResponse(address, deviceObject,
-                        bacnet.enum.PropertyIdentifier.OBJECT_LIST), 2, RETRY_DELAY_MS);
-                } catch (err) {
-                    logger.warn(`'${data.name}' complete object-list read failed; retrying by array index: ${err}`);
-                    value = { values: await _readObjectListByIndex(address, deviceObject) };
-                }
-                if (value && value.values && value.values.length) {
-                    var objects = [];
-                    var results = [];
-
-                    // Filtrer les objets à lire
-                    for (var index in value.values) {
-                        var object = value.values[index].value;
-                        object.parent = instance;
-                        if (_isObjectToShow(object.type)) {
-                            objects.push(object);
-                        }
-                    }
-
-                    logger.info(`'${data.name}' reading ${objects.length} objects...`);
-
-                    // Lire les objets par batch de 10 avec délai
-                    const BATCH_SIZE = 10;
-                    const DELAY_MS = 100;
-
-                    for (let i = 0; i < objects.length; i += BATCH_SIZE) {
-                        const batch = objects.slice(i, i + BATCH_SIZE);
-                        const batchPromises = batch.map(obj => {
-                            try {
-                                return _readProperty(_getDeviceAddress(devices[instance]), { type: obj.type, instance: obj.instance}, bacnet.enum.PropertyIdentifier.OBJECT_NAME);
-                            } catch (error) {
-                                logger.error(`'${data.name}' _readObjectList error! ${error}`);
-                                return Promise.resolve(null);
-                            }
-                        });
-
-                        try {
-                            const batchResults = await Promise.all(batchPromises);
-                            results.push(...batchResults);
-                            logger.info(`'${data.name}' read ${Math.min(i + BATCH_SIZE, objects.length)}/${objects.length} objects`);
-                        } catch (batchErr) {
-                            logger.error(`'${data.name}' batch error: ${batchErr}`);
-                        }
-
-                        // Délai entre les batches
-                        if (i + BATCH_SIZE < objects.length) {
-                            await new Promise(r => setTimeout(r, DELAY_MS));
-                        }
-                    }
-
-                    // Associer les noms aux objets
-                    let resolvedCount = 0;
-                    for (var idx in results) {
-                        if (results[idx]) {
-                            resolvedCount++;
-                            var object = _getObject(objects, results[idx].type, results[idx].instance);
-                            if (object) {
-                                object.id = _formatId(object.type, object.instance);
-                                object.name = results[idx].value;
-                                object.class = _getObjectClass(object.type);
-                            }
-                        }
-                    }
-                    if (resolvedCount !== objects.length) {
-                        logger.warn(`'${data.name}' _readObjectList partial: ${resolvedCount}/${objects.length} objects named`);
-                    }
-                    resolve(objects);
-                } else {
-                    resolve([]);
+                value = { values: await _readObjectListByIndex(address, deviceObject) };
+            } catch (err2) {
+                logger.error(`'${data.name}' _readObjectList error! ${err2}`);
+                return [];
+            }
+        }
+        if (!(value && value.values && value.values.length)) {
+            return [];
+        }
+        var objects = [];
+        for (var index in value.values) {
+            var object = value.values[index] && value.values[index].value;
+            if (!object || typeof object !== 'object') continue;
+            object.parent = instance;
+            if (_isObjectToShow(object.type)) {
+                objects.push(object);
+            }
+        }
+        logger.info(`'${data.name}' reading ${objects.length} objects...`);
+        const names = {};
+        if (objects.length && typeof client.readPropertyMultiple === 'function') {
+            try {
+                const out = await rpm.readAll({
+                    objects: objects.map(o => ({ type: o.type, instance: o.instance })),
+                    propertyId: PROP_OBJECT_NAME,
+                    device: { maxApdu: device.maxApdu, maxObjects: 20, rpmSupported: device.rpmSupported },
+                    responseBytesPerObject: 80,
+                    apduTimeout,
+                    concurrency: MAX_INFLIGHT_PER_DEVICE,
+                    request: (batch) => this_.apiFunctionWrapper(address, batch.map(o => ({ objectId: { type: o.type, instance: o.instance }, properties: [{ id: PROP_OBJECT_NAME }] }))),
+                    readOne: (obj) => _readPropertyResponse(address, obj, PROP_OBJECT_NAME).then(v => {
+                        if (!v || !Array.isArray(v.values)) throw new Error('INVALID_DECODING: malformed ReadProperty reply');
+                        return v.values;
+                    })
+                });
+                for (const v of out.values) {
+                    const first = Array.isArray(v.value) ? v.value[0] : v.value;
+                    const name = first && typeof first === 'object' && 'value' in first ? first.value : first;
+                    if (name !== undefined && name !== null) names[`${v.objectId.type}:${v.objectId.instance}`] = name;
                 }
             } catch (err) {
-                logger.error(`'${data.name}' _readObjectList error! ${err}`);
-                resolve([]);
+                logger.warn(`'${data.name}' batched object-name read failed: ${err}`);
             }
-        });
+        }
+        // missing names (RPM unsupported, per-object errors): read one by one
+        const missing = objects.filter(o => names[`${o.type}:${o.instance}`] === undefined);
+        const BATCH_SIZE = 10;
+        for (let i = 0; i < missing.length; i += BATCH_SIZE) {
+            const batch = missing.slice(i, i + BATCH_SIZE);
+            const res = await Promise.all(batch.map(o => _readProperty(address, { type: o.type, instance: o.instance }, PROP_OBJECT_NAME)));
+            res.forEach(r => { if (r) names[`${r.type}:${r.instance}`] = r.value; });
+        }
+        let resolvedCount = 0;
+        for (const object of objects) {
+            const name = names[`${object.type}:${object.instance}`];
+            if (name !== undefined) {
+                resolvedCount++;
+                object.id = _formatId(object.type, object.instance);
+                object.name = name;
+                object.class = _getObjectClass(object.type);
+            }
+        }
+        if (resolvedCount !== objects.length) {
+            logger.warn(`'${data.name}' _readObjectList partial: ${resolvedCount}/${objects.length} objects named`);
+        }
+        logger.info(`'${data.name}' read ${resolvedCount}/${objects.length} object names`);
+        return objects;
     }
 
     /**
@@ -605,18 +658,29 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         return values;
     }
 
+    // ReadProperty through the per-device limiter, with a hard deadline so a lost callback cannot hang
     var _readPropertyResponse = function(address, bacobj, property, options) {
-        return new Promise(function (resolve, reject) {
-            const callback = (err, value) => err ? reject(err) : resolve(value);
-            deviceLimiter(_limitKey(address), () => new Promise((res, rej) => {
-                const cb = (err, value) => err ? rej(err) : res(value);
+        return deviceLimiter(_limitKey(address), () => new Promise((res, rej) => {
+            const c = client;
+            if (!c) return rej(new Error('not connected'));
+            let done = false;
+            const timer = setTimeout(() => { if (!done) { done = true; rej(new Error('ERR_TIMEOUT: no reply (deadline)')); } }, apduTimeout * 3 + 1000);
+            const cb = (err, value) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                err ? rej(err) : res(value);
+            };
+            try {
                 if (options) {
-                    client.readProperty(address, bacobj, property, options, cb);
+                    c.readProperty(address, bacobj, property, options, cb);
                 } else {
-                    client.readProperty(address, bacobj, property, cb);
+                    c.readProperty(address, bacobj, property, cb);
                 }
-            })).then(resolve, reject);
-        });
+            } catch (err) {
+                cb(err);
+            }
+        }));
     }
 
     /**
@@ -625,9 +689,9 @@ function BACNETclient(_data, _logger, _events, _runtime) {
      * @param {*} property
      */
     var _readProperty = function(address, bacobj, property) {
-        return new Promise(function (resolve, reject) {
+        return new Promise(function (resolve) {
             bacnetSeg.withRetry(() => _readPropertyResponse(address, bacobj, property), 2, RETRY_DELAY_MS).then((value) => {
-                if (value && value.values && value.values[0] && value.values[0].value) {
+                if (value && value.values && value.values[0] && value.values[0].value !== undefined) {
                     resolve({ type: bacobj.type, instance: bacobj.instance, value: value.values[0].value });
                 } else {
                     resolve();
@@ -640,34 +704,29 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     }
 
     var _writeProperty = function(address, bacobj, value) {
-        return new Promise(function (resolve, reject) {
-            var tvalue = {type: bacnet.enum.ApplicationTag.NULL, value: value};
-            bacobj.type = parseInt(bacobj.type);
-            bacobj.instance = parseInt(bacobj.instance);
-            if (bacobj.type === bacnet.enum.ObjectType.ANALOG_INPUT ||
-                bacobj.type === bacnet.enum.ObjectType.ANALOG_OUTPUT ||
-                bacobj.type === bacnet.enum.ObjectType.ANALOG_VALUE) {
-                tvalue.type = bacnet.enum.ApplicationTag.REAL;
-                tvalue.value = parseFloat(value);
-            } else if (bacobj.type === bacnet.enum.ObjectType.BINARY_INPUT ||
-                bacobj.type === bacnet.enum.ObjectType.BINARY_OUTPUT ||
-                bacobj.type === bacnet.enum.ObjectType.BINARY_VALUE ||
-                bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_INPUT ||
-                bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_OUTPUT ||
-                bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_VALUE) {
-                tvalue.type = bacnet.enum.ApplicationTag.ENUMERATED;
-                tvalue.value = typeof value === 'boolean' ? Number(value) : parseInt(value);
-            }
-
-            client.writeProperty(address, bacobj, bacnet.enum.PropertyIdentifier.PRESENT_VALUE, [tvalue], { priority: 16 }, (err, result) => {
-                if (err) {
-                    reject(err);
-                    console.error('value: ', err);
-                } else {
-                    resolve();
-                }
+        var tvalue = {type: bacnet.enum.ApplicationTag.NULL, value: value};
+        bacobj.type = parseInt(bacobj.type);
+        bacobj.instance = parseInt(bacobj.instance);
+        if (bacobj.type === bacnet.enum.ObjectType.ANALOG_INPUT ||
+            bacobj.type === bacnet.enum.ObjectType.ANALOG_OUTPUT ||
+            bacobj.type === bacnet.enum.ObjectType.ANALOG_VALUE) {
+            tvalue.type = bacnet.enum.ApplicationTag.REAL;
+            tvalue.value = parseFloat(value);
+        } else if (bacobj.type === bacnet.enum.ObjectType.BINARY_INPUT ||
+            bacobj.type === bacnet.enum.ObjectType.BINARY_OUTPUT ||
+            bacobj.type === bacnet.enum.ObjectType.BINARY_VALUE ||
+            bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_INPUT ||
+            bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_OUTPUT ||
+            bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_VALUE) {
+            tvalue.type = bacnet.enum.ApplicationTag.ENUMERATED;
+            tvalue.value = typeof value === 'boolean' ? Number(value) : parseInt(value);
+        }
+        return deviceLimiter(_limitKey(address), () => new Promise((resolve, reject) => {
+            if (!client) return reject(new Error('not connected'));
+            client.writeProperty(address, bacobj, bacnet.enum.PropertyIdentifier.PRESENT_VALUE, [tvalue], { priority: 16 }, (err) => {
+                err ? reject(err) : resolve();
             });
-        });
+        }));
     }
 
     /**
@@ -829,12 +888,13 @@ function BACNETclient(_data, _logger, _events, _runtime) {
      */
     var _checkWorking = function (check) {
         if (check && working) {
+            overloading++;
             logger.warn(`'${data.name}' working (connection || polling) overload! ${overloading}`);
-            if (overloading >= 3) {
-                client.close();
-            } else {
+            if (overloading < 3) {
                 return false;
             }
+            // every request has a deadline, so a stuck flag is a bug: release it instead of blocking forever
+            logger.warn(`'${data.name}' working flag released after ${overloading} overloads`);
         }
         overloading = 0;
         working = check;
@@ -860,10 +920,9 @@ function BACNETclient(_data, _logger, _events, _runtime) {
 
     var _getDeviceAddress = function (device) {
         if (!device) {
-            logger.error(`'${data.name}' _getDeviceAddress error! device is undefined`);
             return null;
         }
-        return device.address || (device.sender ? device.sender.address : null);
+        return device.address || (device.sender ? device.sender.address : null) || null;
     }
 }
 
@@ -879,8 +938,9 @@ module.exports = {
 
 function loadBacnetLib(manager) {
     if (!bacnet) {
-        try { bacnet = require('node-bacnet'); } catch { }
-        if (!bacnet && manager) { try { bacnet = manager.require('node-bacnet'); } catch { } }
+        // the plugin manager first: it resolves the installed plugin (and lets tests inject a mock)
+        if (manager && typeof manager.require === 'function') { try { bacnet = manager.require('node-bacnet'); } catch { } }
+        if (!bacnet) { try { bacnet = require('node-bacnet'); } catch { } }
     }
     return !!bacnet;
 }
