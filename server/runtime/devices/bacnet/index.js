@@ -6,6 +6,7 @@
 var bacnet;
 const utils = require('../../utils');
 const deviceUtils = require('../device-utils');
+const bacnetSeg = require('./segmentation');
 
 function BACNETclient(_data, _logger, _events, _runtime) {
 
@@ -27,6 +28,16 @@ function BACNETclient(_data, _logger, _events, _runtime) {
 
     var devices = {};                   // Devices found { id, maxApdu, segmentation, vendorId }
     var rpmErrorByDevice = {};          // Track RPM error state per device to reduce log noise
+    // Many BACnet devices accept only a few concurrent transactions: limit requests per device address
+    const MAX_INFLIGHT_PER_DEVICE = Math.max(1, parseInt(_data && _data.property && _data.property.maxInFlight) || 2);
+    const RETRY_ATTEMPTS = 3;
+    const RETRY_DELAY_MS = 300;
+    var deviceLimiter = bacnetSeg.createKeyedLimiter(MAX_INFLIGHT_PER_DEVICE);
+    var _limitKey = function (address) {
+        if (!address) return '?';
+        if (typeof address === 'string') return address;
+        return `${address.forwardedFrom || ''}|${address.address || ''}`;
+    };
 
     /**
      * Connect the client to BACnet device
@@ -139,12 +150,9 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     // https://stackoverflow.com/questions/5010288/how-to-make-a-function-wait-until-a-callback-has-been-called-using-node-js
     this.apiFunctionWrapper = function (deviceAddress, requestArray) {
         return new Promise((resolve, reject) => {
-            client.readPropertyMultiple(deviceAddress, requestArray, async (err, value) => {
-                if (err) {
-                    reject(err);
-                }
-                resolve(value);
-            });
+            deviceLimiter(_limitKey(deviceAddress), () => new Promise((res, rej) => {
+                client.readPropertyMultiple(deviceAddress, requestArray, (err, value) => err ? rej(err) : res(value));
+            })).then(resolve, reject);
         });
     }
 
@@ -366,6 +374,13 @@ function BACNETclient(_data, _logger, _events, _runtime) {
             }
             console.log(settings);
             client = new bacnet(settings);
+            try {
+                if (bacnetSeg.patchSegmentation(client, { timeout: settings.adpuTimeout * 2 })) {
+                    logger.info(`'${data.name}' BACnet segmented-response handler installed`);
+                }
+            } catch (err) {
+                logger.warn(`'${data.name}' BACnet segmentation patch failed: ${err}`);
+            }
             //  let options = { maxSegments: bacnet.enum.MaxSegments.MAX_SEG2, maxAdpu: bacnet.enum.MaxAdpu.MAX_APDU1476 };
             //  client.deviceCommunicationControl(ipAddress, 0, bacnet.enum.EnableDisable.DISABLE, (err, value) => {
             //     console.log('value: ', value);
@@ -464,7 +479,8 @@ function BACNETclient(_data, _logger, _events, _runtime) {
             try {
                 let value;
                 try {
-                    value = await _readPropertyResponse(address, deviceObject, bacnet.enum.PropertyIdentifier.OBJECT_LIST);
+                    value = await bacnetSeg.withRetry(() => _readPropertyResponse(address, deviceObject,
+                        bacnet.enum.PropertyIdentifier.OBJECT_LIST), 2, RETRY_DELAY_MS);
                 } catch (err) {
                     logger.warn(`'${data.name}' complete object-list read failed; retrying by array index: ${err}`);
                     value = { values: await _readObjectListByIndex(address, deviceObject) };
@@ -546,8 +562,8 @@ function BACNETclient(_data, _logger, _events, _runtime) {
      * when the list is larger than one APDU.
      */
     var _readObjectListByIndex = async function(address, deviceObject) {
-        const lengthValue = await _readPropertyResponse(address, deviceObject,
-            bacnet.enum.PropertyIdentifier.OBJECT_LIST, { arrayIndex: 0 });
+        const lengthValue = await bacnetSeg.withRetry(() => _readPropertyResponse(address, deviceObject,
+            bacnet.enum.PropertyIdentifier.OBJECT_LIST, { arrayIndex: 0 }), RETRY_ATTEMPTS, RETRY_DELAY_MS);
         const length = lengthValue && lengthValue.values && lengthValue.values[0]
             ? Number(lengthValue.values[0].value) : NaN;
         if (!Number.isSafeInteger(length) || length < 0) {
@@ -555,14 +571,20 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         }
 
         const values = [];
+        let failed = 0;
         const BATCH_SIZE = 10;
         const DELAY_MS = 100;
         for (let start = 1; start <= length; start += BATCH_SIZE) {
             const end = Math.min(start + BATCH_SIZE - 1, length);
             const batch = [];
             for (let arrayIndex = start; arrayIndex <= end; arrayIndex++) {
-                batch.push(_readPropertyResponse(address, deviceObject,
-                    bacnet.enum.PropertyIdentifier.OBJECT_LIST, { arrayIndex: arrayIndex }));
+                batch.push(bacnetSeg.withRetry(() => _readPropertyResponse(address, deviceObject,
+                    bacnet.enum.PropertyIdentifier.OBJECT_LIST, { arrayIndex: arrayIndex }), RETRY_ATTEMPTS, RETRY_DELAY_MS)
+                    .catch(err => {
+                        failed++;
+                        logger.warn(`'${data.name}' object-list[${arrayIndex}] read failed: ${err}`);
+                        return null;
+                    }));
             }
             const batchValues = await Promise.all(batch);
             for (const value of batchValues) {
@@ -574,17 +596,26 @@ function BACNETclient(_data, _logger, _events, _runtime) {
                 await new Promise(r => setTimeout(r, DELAY_MS));
             }
         }
+        if (failed) {
+            logger.warn(`'${data.name}' object-list partial: ${length - failed}/${length} entries read`);
+            if (failed === length) {
+                throw new Error('object-list read by index failed');
+            }
+        }
         return values;
     }
 
     var _readPropertyResponse = function(address, bacobj, property, options) {
         return new Promise(function (resolve, reject) {
             const callback = (err, value) => err ? reject(err) : resolve(value);
-            if (options) {
-                client.readProperty(address, bacobj, property, options, callback);
-            } else {
-                client.readProperty(address, bacobj, property, callback);
-            }
+            deviceLimiter(_limitKey(address), () => new Promise((res, rej) => {
+                const cb = (err, value) => err ? rej(err) : res(value);
+                if (options) {
+                    client.readProperty(address, bacobj, property, options, cb);
+                } else {
+                    client.readProperty(address, bacobj, property, cb);
+                }
+            })).then(resolve, reject);
         });
     }
 
@@ -595,15 +626,15 @@ function BACNETclient(_data, _logger, _events, _runtime) {
      */
     var _readProperty = function(address, bacobj, property) {
         return new Promise(function (resolve, reject) {
-            client.readProperty(address, bacobj, property, (err, value) => {
-                if (err) {
-                    logger.error(`'${data.name}' _readProperty error! ${err}`);
-                    resolve();
-                } else if (value && value.values && value.values[0] && value.values[0].value) {
+            bacnetSeg.withRetry(() => _readPropertyResponse(address, bacobj, property), 2, RETRY_DELAY_MS).then((value) => {
+                if (value && value.values && value.values[0] && value.values[0].value) {
                     resolve({ type: bacobj.type, instance: bacobj.instance, value: value.values[0].value });
                 } else {
                     resolve();
                 }
+            }, (err) => {
+                logger.error(`'${data.name}' _readProperty error! ${err}`);
+                resolve();
             });
         });
     }
