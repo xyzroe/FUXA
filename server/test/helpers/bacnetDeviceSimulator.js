@@ -6,12 +6,49 @@
  * or by array index) and OBJECT_NAME of any object. It behaves like a strict
  * device: a SegmentACK with the SERVER bit set, or an unexpected SegmentACK,
  * is answered with Abort reason 2 (INVALID_APDU_IN_THIS_STATE).
+ *
+ * ReadPropertyMultiple (PRESENT_VALUE as REAL, OBJECT_NAME) with:
+ *   maxApdu (default 1476)            largest APDU accepted/sent; bigger requests get Abort 11
+ *   segmentation (default true)       false: replies > maxApdu get Abort 4 (also ReadProperty)
+ *   rpmMaxObjects (default 0 = any)   more objects in one RPM get Abort 9 (out of resources)
+ *   rpmSupported (default true)       false: RPM gets Reject 9 (unrecognized service)
+ *   errorObjects: [instance, ...]     per-object error unknown-object in RPM / ReadProperty
+ *   onRequest(info) -> undefined | 'drop' | 'malformed' (undecodable ACK) | {delay: ms}
+ *   iAm: 'unicast' (default) | 'off' | 'broadcast' (sent to iAmBroadcastAddress)
+ * stats.maxRequestApdu / stats.maxResponseApdu record the largest APDUs seen.
  */
 
 const dgram = require('node:dgram');
 
 const PROP_OBJECT_LIST = 76;
 const PROP_OBJECT_NAME = 77;
+const PROP_PRESENT_VALUE = 85;
+const SVC_READ_PROPERTY = 0x0C;
+const SVC_READ_PROPERTY_MULTIPLE = 0x0E;
+
+function encReal(v) { const b = Buffer.alloc(5); b[0] = 0x44; b.writeFloatBE(v, 1); return b; }
+
+/** Decode ReadAccessSpecifications; returns [{objType, instance, props:[{prop, arrayIndex}]}] or null. */
+function decodeRpm(buf, off) {
+    const specs = [];
+    const readUint = (o, n) => { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + buf[o + i]; return v; };
+    while (off < buf.length) {
+        if (buf[off] !== 0x0C || off + 6 > buf.length) return null;
+        const raw = buf.readUInt32BE(off + 1); off += 5;
+        if (buf[off] !== 0x1E) return null; off++;
+        const spec = { objType: raw >>> 22, instance: raw & 0x3FFFFF, props: [] };
+        while (off < buf.length && buf[off] !== 0x1F) {
+            if ((buf[off] & 0xF8) !== 0x08) return null;
+            const n = buf[off] & 0x07; const prop = readUint(off + 1, n); off += 1 + n;
+            let arrayIndex;
+            if (off < buf.length && (buf[off] & 0xF8) === 0x18 && (buf[off] & 0x07) < 5) { const m = buf[off] & 0x07; arrayIndex = readUint(off + 1, m); off += 1 + m; }
+            spec.props.push({ prop, arrayIndex });
+        }
+        if (buf[off] !== 0x1F) return null; off++;
+        specs.push(spec);
+    }
+    return specs;
+}
 
 function encObjectId(type, instance) {
     const v = ((type & 0x3FF) << 22) | (instance & 0x3FFFFF);
@@ -53,17 +90,26 @@ class BacnetDeviceSimulator {
         this.window = o.window || 2;                  // proposed window size
         this.ackTimeoutMs = o.ackTimeoutMs || 800;
         this.maxConcurrent = o.maxConcurrent || 0;    // 0 = unlimited
+        this.maxApdu = o.maxApdu || 1476;
+        this.segmentation = o.segmentation !== false;
+        this.rpmMaxObjects = o.rpmMaxObjects || 0;
+        this.rpmSupported = o.rpmSupported !== false;
+        this.errorObjects = new Set(o.errorObjects || []);
+        this.onRequest = o.onRequest || null;
+        this.iAm = o.iAm || 'unicast';
+        this.iAmBroadcastAddress = o.iAmBroadcastAddress || '127.255.255.255';
         this.objects = [{ type: 8, instance: this.deviceId }];
         for (let i = 0; i < this.objectCount - 1; i++) this.objects.push({ type: 0, instance: 2001 + i });
         this.tx = new Map();
-        this.stats = { aborts: [], segmentAcks: [], serverBitAcks: 0, requests: 0, maxInFlight: 0 };
+        this.stats = { aborts: [], segmentAcks: [], serverBitAcks: 0, requests: 0, maxInFlight: 0,
+            rpmRequests: 0, rpmObjects: [], readProperty: 0, rejects: 0, dropped: 0, maxRequestApdu: 0, maxResponseApdu: 0 };
         this.inFlight = 0;
     }
 
     start(port) {
         return new Promise((resolve) => {
             this.sock = dgram.createSocket('udp4');
-            this.sock.on('message', (m, r) => this._onMessage(m, r));
+            this.sock.on('message', (m, r) => { try { this._onMessage(m, r); } catch (e) { /* malformed input */ } });
             this.sock.bind(port || 0, '127.0.0.1', () => { this.port = this.sock.address().port; resolve(this.port); });
         });
     }
@@ -78,6 +124,7 @@ class BacnetDeviceSimulator {
         const npdu = Buffer.from([0x01, 0x00]);
         const len = 4 + npdu.length + apdu.length;
         const bvlc = Buffer.from([0x81, 0x0A, len >> 8, len & 0xFF]);
+        if ((apdu[0] & 0xF0) !== 0x40) this.stats.maxResponseApdu = Math.max(this.stats.maxResponseApdu, apdu.length);
         this.sock.send(Buffer.concat([bvlc, npdu, apdu]), r.port, r.address);
     }
 
@@ -99,14 +146,74 @@ class BacnetDeviceSimulator {
         if (pdu === 0x00) return this._onConfirmed(apdu, r);
         if (pdu === 0x40) return this._onSegmentAck(apdu, r);
         if (pdu === 0x10 && apdu[1] === 0x08) { // Who-Is -> I-Am (broadcast replies are sent unicast here)
-            return this._send(Buffer.concat([Buffer.from([0x10, 0x00, 0xC4]), encObjectId(8, this.deviceId),
-                encUnsigned(0x20, 1476), Buffer.from([0x91, 0x00]), encUnsigned(0x20, 260)]), r);
+            if (this.iAm === 'off') return;
+            const iam = Buffer.concat([Buffer.from([0x10, 0x00, 0xC4]), encObjectId(8, this.deviceId),
+                encUnsigned(0x20, this.maxApdu), Buffer.from([0x91, this.segmentation ? 0x00 : 0x03]), encUnsigned(0x20, 260)]);
+            if (this.iAm === 'broadcast') {
+                this.sock.setBroadcast(true);
+                return this._send(iam, { address: this.iAmBroadcastAddress, port: r.port });
+            }
+            return this._send(iam, r);
         }
     }
 
     _onConfirmed(apdu, r) {
         const invokeId = apdu[2], service = apdu[3];
-        if (service !== 0x0C) return this._send(Buffer.from([0x60, invokeId, service]), r); // reject
+        this.stats.maxRequestApdu = Math.max(this.stats.maxRequestApdu, apdu.length);
+        if (this.onRequest) {
+            const action = this.onRequest({ service, invokeId, apdu, sim: this });
+            if (action === 'drop') { this.stats.dropped++; return; }
+            if (action === 'malformed') return this._send(Buffer.from([0x30, invokeId, service, 0x1E, 0x1F]), r);
+            if (action && action.delay) {
+                const copy = Buffer.from(apdu);
+                return setTimeout(() => { if (this.sock) this._handleConfirmed(copy, r); }, action.delay);
+            }
+        }
+        return this._handleConfirmed(apdu, r);
+    }
+
+    _reject(invokeId, reason, r) {
+        this.stats.rejects++;
+        this._send(Buffer.from([0x60, invokeId, reason]), r);
+    }
+
+    _onRpm(apdu, r) {
+        const invokeId = apdu[2];
+        if (!this.rpmSupported) return this._reject(invokeId, 9 /* UNRECOGNIZED_SERVICE */, r);
+        if (apdu.length > this.maxApdu) return this._abort(invokeId, 11 /* APDU_TOO_LONG */, r);
+        const specs = decodeRpm(apdu, 4);
+        if (!specs) return this._reject(invokeId, 4 /* INVALID_TAG */, r);
+        this.stats.rpmRequests++;
+        this.stats.rpmObjects.push(specs.length);
+        if (this.rpmMaxObjects && specs.length > this.rpmMaxObjects) return this._abort(invokeId, 9 /* OUT_OF_RESOURCES */, r);
+        const parts = [];
+        for (const sp of specs) {
+            parts.push(Buffer.from([0x0C]), encObjectId(sp.objType, sp.instance), Buffer.from([0x1E]));
+            for (const p of sp.props) {
+                parts.push(encUnsigned(0x28, p.prop));
+                if (p.arrayIndex !== undefined) parts.push(encUnsigned(0x38, p.arrayIndex));
+                const known = !this.errorObjects.has(sp.instance);
+                let val = null;
+                if (known && p.prop === PROP_PRESENT_VALUE) val = encReal(sp.instance + 0.5);
+                else if (known && p.prop === PROP_OBJECT_NAME) val = encCharString(`AI_${sp.objType}_${sp.instance}`);
+                if (val) parts.push(Buffer.from([0x4E]), val, Buffer.from([0x4F]));
+                else parts.push(Buffer.from([0x5E, 0x91, known ? 2 : 1, 0x91, known ? 32 : 31, 0x5F]));
+            }
+            parts.push(Buffer.from([0x1F]));
+        }
+        const body = Buffer.concat(parts);
+        if (body.length + 3 > this.maxApdu) {
+            const segAccepted = (apdu[0] & 0x02) !== 0;
+            return this._abort(invokeId, (this.segmentation && segAccepted) ? 1 /* BUFFER_OVERFLOW */ : 4, r);
+        }
+        this._send(Buffer.concat([Buffer.from([0x30, invokeId, SVC_READ_PROPERTY_MULTIPLE]), body]), r);
+    }
+
+    _handleConfirmed(apdu, r) {
+        const invokeId = apdu[2], service = apdu[3];
+        if (service === SVC_READ_PROPERTY_MULTIPLE) return this._onRpm(apdu, r);
+        if (service !== SVC_READ_PROPERTY) return this._reject(invokeId, 9, r);
+        this.stats.readProperty++;
         this.stats.requests++;
         this.inFlight++;
         this.stats.maxInFlight = Math.max(this.stats.maxInFlight, this.inFlight);
@@ -127,6 +234,11 @@ class BacnetDeviceSimulator {
             } else {
                 values = Buffer.concat(this.objects.map(o => Buffer.concat([Buffer.from([0xC4]), encObjectId(o.type, o.instance)])));
             }
+        } else if (this.errorObjects.has(rp.instance)) {
+            done();
+            return this._send(Buffer.from([0x50, invokeId, 0x0C, 0x91, 1, 0x91, 31]), r); // object/unknown-object
+        } else if (rp.prop === PROP_PRESENT_VALUE) {
+            values = encReal(rp.instance + 0.5);
         } else if (rp.prop === PROP_OBJECT_NAME) {
             values = encCharString(`AI_${rp.objType}_${rp.instance}`);
         } else {
@@ -139,7 +251,7 @@ class BacnetDeviceSimulator {
             done();
             return this._send(Buffer.concat([Buffer.from([0x30, invokeId, 0x0C]), body]), r);
         }
-        if (!segAccepted) { done(); return this._abort(invokeId, 4, r); }
+        if (!segAccepted || !this.segmentation) { done(); return this._abort(invokeId, 4, r); }
         const chunks = [];
         for (let i = 0; i < body.length; i += this.segmentSize) chunks.push(body.slice(i, i + this.segmentSize));
         const key = `${r.address}:${r.port}#${invokeId}`;
