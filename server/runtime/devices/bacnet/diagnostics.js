@@ -102,8 +102,12 @@ function createDiagnostics(options) {
             `vendorId=${x.vendorId} ${x.accepted ? 'accepted' : 'ignored'}${x.reason ? ' (' + x.reason + ')' : ''}`);
     }
 
+    /** perDevice: id -> { tags, objects }, objects are shown when Tags share them */
     function tagCheck(perDevice, unmatchedIds) {
-        const parts = Object.keys(perDevice || {}).map((id) => `${id}:${perDevice[id]}`);
+        const parts = Object.keys(perDevice || {}).map((id) => {
+            const { tags, objects } = perDevice[id];
+            return `${id}:${tags}${objects !== tags ? `(${objects} objects)` : ''}`;
+        });
         log('info', `tags per device ${parts.join(' ') || 'none'}`);
         if (unmatchedIds && unmatchedIds.length) {
             log('warn', `tags reference device ids not found: ${unmatchedIds.join(',')}`);
@@ -132,7 +136,7 @@ function createDiagnostics(options) {
         if (!firstCycleLogged) {
             firstCycleLogged = true;
             log('info', `first poll objects=${s.objects || 0} batches=${s.batches || 0} largestRequest=${s.largestRequest || 0} ` +
-                `values=${s.values || 0} errors=${s.errors || 0} duration=${s.durationMs || 0}ms`);
+                `values=${s.values || 0} tags=${s.tags || 0} errors=${s.errors || 0} duration=${s.durationMs || 0}ms`);
         }
         tick();
     }

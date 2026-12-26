@@ -41,7 +41,7 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     var apduTimeout = 6000;
 
     var varsValue = {};                 // Signale to send to frontend { id, type, value }
-    var requestItemsMap = {};           // Map of request (JSON, CSV, XML, ...) {key: item path, value: tag}
+    var requestItemsMap = {};           // deviceId -> { object 'type-instance': [Tags that use the object] }
     var objectsMapToRead = {};          // deviceId -> [{type, instance}]
     var lastTimestampValue;             // Last Timestamp of real values read
     var overloading = 0;                // Overloading counter to mange the break connection
@@ -264,7 +264,8 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         const failedBatches = out.values.length ? (out.errors.length ? 1 : 0) : (out.errors.length ? out.stats.batches : 0);
         diag.cycle({
             objects: objects.length, batches: out.stats.batches, largestRequest: out.stats.maxBatch,
-            values: out.values.length, errors: out.errors.length, durationMs: Date.now() - t0,
+            values: out.values.length, tags: result.reduce((n, r) => n + _getObjectTags(deviceId, r.address).length, 0),
+            errors: out.errors.length, durationMs: Date.now() - t0,
             okBatches: Math.max(0, out.stats.batches - failedBatches), failedBatches, timeouts: out.stats.timeouts,
             replyTimesMs: replyTimes, batchSize: device.rpmBatchSize || Math.min(MAX_OBJECTS_PER_REQUEST, objects.length)
         });
@@ -278,20 +279,28 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         data = JSON.parse(JSON.stringify(_data));
         try {
             requestItemsMap = {};
+            objectsMapToRead = {};
+            varsValue = {};             // drop the values of removed Tags and of Tags moved to another object
             var count = Object.keys(data.tags).length;
             for (var id in data.tags) {
-                if (!requestItemsMap[data.tags[id].memaddress]) {
-                    requestItemsMap[data.tags[id].memaddress] = {};
+                const tag = data.tags[id];
+                const obj = _parseObjectId(tag.address);
+                if (!obj) {
+                    logger.warn(`'${data.name}' tag '${tag.name || id}' ignored, invalid address '${tag.address}'`);
+                    continue;
                 }
-                requestItemsMap[data.tags[id].memaddress][data.tags[id].address] = data.tags[id];
-            }
-            objectsMapToRead = {};
-            for (var deviceId in requestItemsMap) {
-                objectsMapToRead[deviceId] = [];
-                for (var tagId in requestItemsMap[deviceId]) {
-                    let obj = _extractId(requestItemsMap[deviceId][tagId].address);
-                    objectsMapToRead[deviceId].push({ type: parseInt(obj.type), instance: parseInt(obj.instance) });
+                const deviceId = tag.memaddress;
+                if (!requestItemsMap[deviceId]) {
+                    requestItemsMap[deviceId] = {};
+                    objectsMapToRead[deviceId] = [];
                 }
+                // more Tags can use the same object: it is read once and its value goes to all of them
+                const key = _formatId(obj.type, obj.instance);
+                if (!requestItemsMap[deviceId][key]) {
+                    requestItemsMap[deviceId][key] = [];
+                    objectsMapToRead[deviceId].push(obj);
+                }
+                requestItemsMap[deviceId][key].push(tag);
             }
             logger.info(`'${data.name}' data loaded (${count})`, true);
         } catch (err) {
@@ -339,7 +348,11 @@ function BACNETclient(_data, _logger, _events, _runtime) {
      */
     this.setValue = async function (tagId, value) {
         if (data.tags[tagId]) {
-            var obj = _extractId(data.tags[tagId].address);
+            var obj = _parseObjectId(data.tags[tagId].address);
+            if (!obj) {
+                logger.error(`'${data.name}' _writeProperty error! tag ${tagId} has an invalid address '${data.tags[tagId].address}'`);
+                return false;
+            }
             value = await deviceUtils.tagRawCalculator(value, data.tags[tagId], runtime);
             const device = devices[data.tags[tagId].memaddress];
             const address = device ? _getDeviceAddress(device) : null;
@@ -524,7 +537,10 @@ function BACNETclient(_data, _logger, _events, _runtime) {
             diag.iAm({ address: d.address, deviceId: id, maxApdu: d.maxApdu, segmentation: d.segmentation, vendorId: d.vendorId, accepted: true, reason: d.probed ? 'probed' : undefined });
         }
         const perDevice = {};
-        Object.keys(objectsMapToRead).forEach(id => { perDevice[id] = objectsMapToRead[id].length; });
+        Object.keys(objectsMapToRead).forEach(id => {
+            const tags = Object.values(requestItemsMap[id]).reduce((n, list) => n + list.length, 0);
+            perDevice[id] = { tags, objects: objectsMapToRead[id].length };
+        });
         diag.tagCheck(perDevice, Object.keys(perDevice).filter(id => !devices[id]));
     }
 
@@ -857,28 +873,37 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         const timestamp = new Date().getTime();
         const tagsToSave = {};
         for (const item of vars) {
-            const tag = requestItemsMap[deviceId] && requestItemsMap[deviceId][item.address];
-            if (!tag) continue;
-            // keep the entry between cycles: the previous raw value is needed to detect a change
-            const current = varsValue[tag.id] || (varsValue[tag.id] = { id: tag.id });
-            current.type = item.type;
-            current.daq = tag.daq;
-            current.changed = !Object.is(current.rawValue, item.rawValue);
-            current.rawValue = item.rawValue;
-            if (utils.isNullOrUndefined(item.rawValue)) {
-                current.value = null;
-            } else {
-                // the deadband compares with the previous value before scaling, which is not kept for scaled tags
-                const previous = _isScaled(tag) ? null : current.value;
-                current.value = await deviceUtils.tagValueCompose(item.rawValue, previous, tag, runtime);
-                if (this.addDaq && deviceUtils.tagDaqToSave(current, timestamp)) {
-                    tagsToSave[tag.id] = { id: tag.id, value: current.value, type: item.type, daq: tag.daq, timestamp: timestamp };
+            for (const tag of _getObjectTags(deviceId, item.address)) {
+                // keep the entry between cycles: the previous raw value is needed to detect a change
+                const current = varsValue[tag.id] || (varsValue[tag.id] = { id: tag.id });
+                current.type = item.type;
+                current.daq = tag.daq;
+                current.changed = !Object.is(current.rawValue, item.rawValue);
+                current.rawValue = item.rawValue;
+                if (utils.isNullOrUndefined(item.rawValue)) {
+                    current.value = null;
+                } else {
+                    // the deadband compares with the previous value before scaling, which is not kept for scaled tags
+                    const previous = _isScaled(tag) ? null : current.value;
+                    current.value = await deviceUtils.tagValueCompose(item.rawValue, previous, tag, runtime);
+                    if (this.addDaq && deviceUtils.tagDaqToSave(current, timestamp)) {
+                        tagsToSave[tag.id] = { id: tag.id, value: current.value, type: item.type, daq: tag.daq, timestamp: timestamp };
+                    }
+                    current.timestamp = timestamp;
                 }
-                current.timestamp = timestamp;
+                current.changed = false;
             }
-            current.changed = false;
         }
         return tagsToSave;
+    }
+
+    /**
+     * Return all Tags that use the object of the device
+     * @param {*} deviceId
+     * @param {*} objectId formatted object id
+     */
+    var _getObjectTags = function (deviceId, objectId) {
+        return (requestItemsMap[deviceId] && requestItemsMap[deviceId][objectId]) || [];
     }
 
     var _isScaled = function (tag) {
@@ -905,12 +930,13 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     }
 
     /**
-     * Return id and type from formatted id
+     * Return type and instance (numbers) from formatted id, null if it is not valid
      * @param {*} id
      */
-    var _extractId = function (id) {
-        let tks = id.split('-');
-        return { type: tks[0], instance: tks[1] };
+    var _parseObjectId = function (id) {
+        const tks = String(id).split('-');
+        const type = parseInt(tks[0]), instance = parseInt(tks[1]);
+        return Number.isNaN(type) || Number.isNaN(instance) ? null : { type, instance };
     }
 
     /**

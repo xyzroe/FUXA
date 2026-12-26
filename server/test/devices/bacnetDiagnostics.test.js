@@ -45,8 +45,8 @@ describe('BACnet diagnostics', () => {
 
     it('first cycle is detailed and a summary is emitted every interval', () => {
         const { d, lines, clock } = setup();
-        d.cycle({ objects: 164, batches: 4, largestRequest: 50, values: 164, errors: 0, durationMs: 120, okBatches: 4, replyTimesMs: [10, 30], batchSize: 50 });
-        assert.match(lines[0].m, /first poll objects=164 batches=4 largestRequest=50 values=164 errors=0 duration=120ms/);
+        d.cycle({ objects: 164, batches: 4, largestRequest: 50, values: 164, tags: 166, errors: 0, durationMs: 120, okBatches: 4, replyTimesMs: [10, 30], batchSize: 50 });
+        assert.match(lines[0].m, /first poll objects=164 batches=4 largestRequest=50 values=164 tags=166 errors=0 duration=120ms/);
         clock.advance(30000);
         d.cycle({ okBatches: 3, failedBatches: 1, timeouts: 1, aborts: { 4: 1 }, replyTimesMs: [50], batchSize: 25 });
         d.cycle({ skipped: true });
@@ -89,13 +89,14 @@ describe('BACnet diagnostics', () => {
         d.start({ version: '1.0', apduTimeout: 6000, batchCap: 50, maxInFlight: 2, address: '0.0.0.0:47808', sharedClients: 4 });
         d.connect({ address: '0.0.0.0:47808', error: true, code: 'EADDRINUSE', fallback: true });
         d.iAm({ address: '10.0.0.5', deviceId: 7, maxApdu: 480, segmentation: 3, vendorId: 5, accepted: false, reason: 'id not in tags' });
-        d.tagCheck({ 7: 164 }, [9]);
+        d.tagCheck({ 7: { tags: 164, objects: 164 }, 8: { tags: 12, objects: 10 }, 9: { tags: 1, objects: 1 } }, [9]);
         d.hub({ unmatchedBySource: {}, malformed: 0, inFlight: 0 });
         d.hub({ unmatchedBySource: { '10.0.0.9': 2 }, malformed: 1, inFlight: 3 });
         const all = lines.map((x) => x.m).join('\n');
         assert.match(all, /sharedClients=4/);
         assert.match(all, /bind failed 0\.0\.0\.0:47808 code=EADDRINUSE sharedPortFallback=true/);
         assert.match(all, /ignored \(id not in tags\)/);
+        assert.match(all, /tags per device 7:164 8:12\(10 objects\) 9:1$/m);
         assert.match(all, /not found: 9/);
         assert.match(all, /hub unmatched=2 \(10\.0\.0\.9:2\) malformed=1 inFlight=3/);
         assert.equal(lines.filter((x) => /hub/.test(x.m)).length, 1);
