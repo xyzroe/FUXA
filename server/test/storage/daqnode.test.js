@@ -73,31 +73,42 @@ for (const holdMapLoad of [false, true]) {
                 collected.info.some(x => x.includes('load-map successful')), 'data connection and loaded map');
             node.addDaqValues(tags, 'device', 'dev-errors');
             await until(() => node.getDaqMap().tag1, 'tag mapping');
-            assert.equal(closes.length, 0);
-            node.close(); closed = true;
-            assert.equal(closes.length, 2, 'observe both real database close events');
-            await Promise.all(closes);
             return tags;
         }
-        it('logs the actual SQLite write error after closing the database', async function () {
+        it('reports values added after closing the database', async function () {
             const tags = await readyWithMappedTag();
+            const closing = node.close(); closed = true;
             node.addDaqValues(tags, 'device', 'dev-errors');
-            await until(() => collected.errors.some(x => x.includes('addDaqfnc failed!')), 'write failure');
-            const error = collected.errors.find(x => x.includes('addDaqfnc failed!'));
-            assert.match(error, /SQLITE_MISUSE/);
-            assert.doesNotMatch(error, /undefined/);
-            await turn(); await turn();
+            node.addDaqValues(tags, 'device', 'dev-errors');
+            assert.equal(collected.warnings.filter(x => x.includes('is closed')).length, 1);
+            await closing;
+            assert.equal(closes.length, 2, 'observe both real database close events');
+            await assert.rejects(node.getDaqValue('tag1', 0, Date.now()), /closed/);
             assert.deepEqual(unhandled, []);
         });
-        it('handles rejected orphan writes in the overload branch', async function () {
+        it('keeps the values and logs the actual SQLite error of a failed write', async function () {
             const tags = await readyWithMappedTag();
+            const nativeExec = sqlite3.Database.prototype.exec;
+            let failures = 0;
+            sandbox.stub(sqlite3.Database.prototype, 'exec').callsFake(function (sql, callback) {
+                if (sql === 'COMMIT' && this.filename.includes('daq-data_') && failures++ === 0) {
+                    return callback(Object.assign(new Error('SQLITE_IOERR: synthetic'), { code: 'SQLITE_IOERR' }));
+                }
+                return nativeExec.call(this, sql, callback);
+            });
+            const before = Date.now();
             node.addDaqValues(tags, 'device', 'dev-errors');
             node.addDaqValues(tags, 'device', 'dev-errors');
-            assert.equal(collected.warnings.filter(x => x.includes('data-overload')).length, 1,
-                'the second synchronous call must exercise the overload branch');
-            await until(() => collected.errors.some(x => x.includes('addDaqfnc failed!')), 'first write rejection');
-            await turn(); await turn();
-            assert.deepEqual(unhandled, [], 'orphan write rejection must have a handler');
+            await until(() => collected.errors.some(x => x.includes('add-daq-values failed!')), 'write failure');
+            assert.match(collected.errors[0], /SQLITE_IOERR/);
+            await node.close(); closed = true;
+            const file = path.join(dbDir, 'daq-data_dev-errors_.db');
+            const rows = await new Promise((resolve, reject) => {
+                const db = new sqlite3.Database(file);
+                db.all('SELECT * FROM data WHERE dt >= ?', [before], (err, result) => db.close(() => err ? reject(err) : resolve(result)));
+            });
+            assert.ok(rows.length >= 2, 'both values are saved by the retry');
+            assert.deepEqual(unhandled, []);
         });
     });
 }

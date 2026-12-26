@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
+const sqlite = require('./sqlite-utils');
 const writeInterval = 5000;
 
 function CurrentTagReadings(_settings, _log) {
@@ -11,9 +12,11 @@ function CurrentTagReadings(_settings, _log) {
     const logger = _log;            // Application logger
     var db_current = null;          // Database of project
     const dataQueue = new Map();    // Tags map
-    let writing = false;
+    let writing = null;             // Promise of the running write
+    const connection = sqlite.createLimiter(1); // One operation at a time on the connection
+    let cleared = false;            // Table cleared during the running write
     let writeTimer = null;
-    let closed = false;
+    let closed = null;              // Promise of close
 
     /**
      * Bind the database resource by create the table if not exist
@@ -29,6 +32,7 @@ function CurrentTagReadings(_settings, _log) {
                 }
                 logger.info(`currentstorage.connected-to ${dbfile} database`, true);
             });
+            db_current.configure('busyTimeout', 5000);
             // prepare query
             var sql = "CREATE TABLE if not exists currentValues (tagId TEXT PRIMARY KEY, deviceId TEXT, value TEXT);";
             db_current.exec(sql, function (err) {
@@ -36,38 +40,67 @@ function CurrentTagReadings(_settings, _log) {
                     logger.error(`currentstorage.bind failed! ${err}`);
                     reject();
                 } else {
-                    resolve(dbfileExist);
+                    sqlite.setFastJournal(db_current).catch(function (err) {
+                        logger.warn(`currentstorage.bind set journal failed! ${err}`);
+                    }).then(function () {
+                        resolve(dbfileExist);
+                    });
                 }
             });  
         });
     }
 
     /**
-     * Write dataQueue in database
+     * Write dataQueue in database, all values in one transaction
      */
     var _writeValues = async function() {
         if (writing || dataQueue.size === 0) return;
-        writing = true;
-        let stmt;
+        writing = connection(_writeBatch);
         try {
-            const batch = Array.from(dataQueue);
+            await writing;
+        } finally {
+            writing = null;
+        }
+    }
+
+    var _writeBatch = async function() {
+        const written = [];
+        let failed = null;
+        let stmt;
+        cleared = false;
+        await sqlite.exec(db_current, 'BEGIN IMMEDIATE');
+        try {
             stmt = db_current.prepare("INSERT OR REPLACE INTO currentValues (tagId, deviceId, value) VALUES (?, ?, ?)");
-            for (const [tagid, tag] of batch) {
+            for (const [tagid, tag] of Array.from(dataQueue)) {
+                // replaced or cleared in the meantime
                 if (dataQueue.get(tagid) !== tag) continue;
-                await new Promise((resolve, reject) => {
-                    stmt.run(tagid, tag.deviceId, tag.value, function(err) {
-                        if (err) reject(err);
-                        else resolve();
-                    });
-                });
-                // A replacement received while SQLite was writing belongs to
-                // the next flush, even when the caller reused its tag object.
-                if (dataQueue.get(tagid) === tag) dataQueue.delete(tagid);
+                const [result] = await sqlite.runEach(stmt, [[tagid, tag.deviceId, tag.value]]);
+                if (result.error) {
+                    failed = result.error;
+                } else {
+                    written.push([tagid, tag]);
+                }
             }
         } finally {
-            if (stmt) stmt.finalize();
-            writing = false;
+            // before the commit: finalize needs the connection, see sqlite-utils
+            if (stmt) await sqlite.finalize(stmt);
         }
+        try {
+            await sqlite.exec(db_current, 'COMMIT');
+        } catch (err) {
+            await sqlite.exec(db_current, 'ROLLBACK').catch(() => {});
+            if (cleared) {
+                await sqlite.exec(db_current, 'DELETE FROM currentValues');
+            }
+            throw failed || err;
+        }
+        for (const [tagid, tag] of written) {
+            // A replacement received while SQLite was writing belongs to
+            // the next flush, even when the caller reused its tag object.
+            if (dataQueue.get(tagid) === tag) dataQueue.delete(tagid);
+        }
+        // the failed values are still queued
+        if (failed) throw failed;
     }
 
     /**
@@ -84,31 +117,40 @@ function CurrentTagReadings(_settings, _log) {
      * Get a list of values per device
      * @param {*} deviceId
      */
-    this.getValuesByDeviceId = function (deviceId) {
-        return new Promise(function (resolve, reject) {
-            var sql = "SELECT tagId, value FROM currentValues WHERE deviceId = ?";
-            db_current.all(sql, [deviceId], function (err, rows) {
-                if (err) {
-                    console.error(err);
-                    reject(err);
-                } else {
-                    const result = rows.map(row => ({ id: row.tagId, value: row.value }));
-                    resolve(result);
-                }
-            });
-        });
+    this.getValuesByDeviceId = async function (deviceId) {
+        try {
+            const rows = await connection(() => sqlite.all(db_current, "SELECT tagId, value FROM currentValues WHERE deviceId = ?", [deviceId]));
+            return rows.map(row => ({ id: row.tagId, value: row.value }));
+        } catch (err) {
+            console.error(err);
+            throw err;
+        }
     }
 
     /**
-     * Close the database
+     * Write the queued values and close the database
      */
     this.close = function () {
-        if (closed) return;
-        closed = true;
+        if (!closed) {
+            closed = _close();
+        }
+        return closed;
+    }
+
+    var _close = async function () {
         clearInterval(writeTimer);
         writeTimer = null;
+        try {
+            await bound;
+            if (writing) {
+                await writing.catch(() => {});
+            }
+            await _writeValues();
+        } catch (error) {
+            logger.error(`currentstorage.close values not saved! ${error}`);
+        }
         if (db_current) {
-            db_current.close();
+            await sqlite.close(db_current).catch(error => logger.error(`currentstorage.close failed! ${error}`));
         }
     }
 
@@ -120,6 +162,7 @@ function CurrentTagReadings(_settings, _log) {
             if (!db_current) {
                 reject('currentstorage.clear failed! (db_current)');
             }
+            cleared = true;
             // prepare query
             var sql = "DELETE FROM currentValues;";
             db_current.exec(sql, function (err) {
@@ -134,7 +177,8 @@ function CurrentTagReadings(_settings, _log) {
         });
     }
 
-    _bind().then(result => {
+    const bound = _bind();
+    bound.then(result => {
         logger.info('currentstorage init successful!', true);
         if (closed) return;
         writeTimer = setInterval(async () => {

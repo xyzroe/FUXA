@@ -40,6 +40,21 @@ function reset() {
     logger.info("daqstorage reset!", true);
 }
 
+/**
+ * Close all databases, resolved when the queued values are written
+ */
+async function close() {
+    const nodes = Object.values(daqDB);
+    daqDB = {};
+    const results = await Promise.allSettled(nodes.map(async node => node.close()));
+    results.filter(result => result.status === 'rejected').forEach(result => {
+        logger.error(`daqstorage.close failed! ${result.reason}`);
+    });
+    if (currentStorateDB) {
+        await currentStorateDB.close();
+    }
+}
+
 function addDaqNode(_id, fncgetprop) {
     var id = _id;
     const dbType = _getDbType();
@@ -136,7 +151,7 @@ function checkRetention() {
     return new Promise(async function (resolve, reject) {
         if (settings.daqstore && _getDbType() === DaqStoreTypeEnum.SQlite && settings.daqstore.retention !== 'none') {
             try {
-                SqliteDB.checkRetention(utils.getRetentionLimit(settings.daqstore.retention), settings.dbDir,
+                await SqliteDB.checkRetention(utils.getRetentionLimit(settings.daqstore.retention), settings.dbDir,
                 (fileDeleted) => {
                     logger.info(`daqstorage.checkRetention file ${fileDeleted} removed`);
                 },
@@ -206,6 +221,7 @@ function _getValue(value) {
 module.exports = {
     init: init,
     reset: reset,
+    close: close,
     addDaqNode: addDaqNode,
     getNodeValues: getNodeValues,
     getNodesValues: getNodesValues,
