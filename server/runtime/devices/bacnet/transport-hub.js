@@ -17,6 +17,7 @@
 
 const dgram = require('dgram');
 const EventEmitter = require('events');
+const { setStallTimeout, clearStallTimeout } = require('./stall-timer');
 
 const DEFAULT_PORT = 47808;
 const MAX_PAYLOAD = 1482;
@@ -24,6 +25,7 @@ const WILDCARD = '0.0.0.0';
 const DEFAULT_TTL_MS = 10000;       // pending confirmed request without any answer
 const SEGMENT_LINGER_MS = 2000;     // keep owner after the final segment (duplicate re-ack)
 const RESERVE_TTL_MS = 5000;        // id allocated but not sent yet
+const MAX_UNSENT = 64;              // frames kept while the socket is binding
 
 const PDU = { CONFIRMED: 0, UNCONFIRMED: 1, SIMPLE_ACK: 2, COMPLEX_ACK: 3, SEGMENT_ACK: 4, ERROR: 5, REJECT: 6, ABORT: 7 };
 
@@ -135,6 +137,7 @@ class TransportHub {
         this.open = new Set();          // members that called open()
         this.pending = new Map();       // "peer#id" -> { owner, timer }
         this.reserved = new Map();      // id -> timer (allocated, not sent yet)
+        this.unsent = [];               // frames sent while the socket is still binding
         this.nextId = 1;
         this.sock = null;
         this.listening = false;
@@ -161,7 +164,7 @@ class TransportHub {
         const wait = this.closed || Promise.resolve();
         this.sock = 'pending';
         wait.then(() => {
-            if (!this.members.size) { this.sock = null; return; }
+            if (!this.members.size) { this.sock = null; this.unsent = []; return; }
             this._bind(false);
         });
     }
@@ -188,6 +191,9 @@ class TransportHub {
             this.listening = true;
             this.ownAddress = sock.address();
             if (reuseAddr) this._log('warn', `bacnet: ${this.key} bound with reuseAddr`);
+            const unsent = this.unsent;
+            this.unsent = [];
+            for (const f of unsent) if (!f.vt._closed) this._send(f.vt, f.buffer, f.buffer.length, f.receiver, f.isBroadcast);
             for (const vt of this.open) this._safe(() => vt.emit('listening', this.ownAddress));
         });
         sock.bind(this.port, this.interface === WILDCARD ? undefined : this.interface);
@@ -198,7 +204,8 @@ class TransportHub {
         this.sock = null;
         this.listening = false;
         this.ownAddress = null;
-        for (const p of this.pending.values()) clearTimeout(p.timer);
+        this.unsent = [];
+        for (const p of this.pending.values()) clearStallTimeout(p.timer);
         this.pending.clear();
         for (const t of this.reserved.values()) clearTimeout(t);
         this.reserved.clear();
@@ -215,7 +222,7 @@ class TransportHub {
         if (!this.members.delete(vt)) return;
         this.open.delete(vt);
         for (const [k, p] of this.pending) {
-            if (p.owner === vt) { clearTimeout(p.timer); this.pending.delete(k); }
+            if (p.owner === vt) { clearStallTimeout(p.timer); this.pending.delete(k); }
         }
         if (!this.members.size) this._shutdown();
     }
@@ -246,12 +253,11 @@ class TransportHub {
 
     _track(key, owner, ttl) {
         const old = this.pending.get(key);
-        if (old) clearTimeout(old.timer);
-        const timer = setTimeout(() => {
+        if (old) clearStallTimeout(old.timer);
+        const timer = setStallTimeout(() => {
             const cur = this.pending.get(key);
             if (cur && cur.timer === timer) this.pending.delete(key);
-        }, ttl);
-        if (timer.unref) timer.unref();
+        }, ttl).unref();
         this.pending.set(key, { owner, timer });
     }
 
@@ -263,8 +269,13 @@ class TransportHub {
 
     // ---- data path ----
     _send(vt, buffer, offset, receiver, isBroadcast) {
-        if (!this.sock || this.sock === 'pending') {
-            this._log('warn', `bacnet: ${this.key} send before listening dropped`);
+        if (!this.listening) {
+            // the client sends (Who-Is) right after open(), while the socket is still binding
+            if (this.sock && this.unsent.length < MAX_UNSENT) {
+                this.unsent.push({ vt, buffer: Buffer.from(buffer.subarray(0, offset)), receiver, isBroadcast });
+            } else {
+                this._log('warn', `bacnet: ${this.key} send before listening dropped`);
+            }
             return;
         }
         const info = inspect(buffer.length > offset ? buffer.subarray(0, offset) : buffer);
@@ -343,7 +354,7 @@ class TransportHub {
             } else if (info.type === PDU.SEGMENT_ACK) {
                 this._track(key, owner, this._ttlFor(owner));
             } else {
-                clearTimeout(entry.timer);
+                clearStallTimeout(entry.timer);
                 this.pending.delete(key);
             }
             this.stats.delivered++;
