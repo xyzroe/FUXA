@@ -16,6 +16,7 @@ const transportHub = require('./transport-hub');
 const discovery = require('./discovery');
 const rpm = require('./rpm-reader');
 const diagnostics = require('./diagnostics');
+const { setStallTimeout, clearStallTimeout, patchRequestTimeout } = require('./stall-timer');
 
 const PROP_PRESENT_VALUE = 85;
 const PROP_OBJECT_NAME = 77;
@@ -44,6 +45,9 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     var objectsMapToRead = {};          // deviceId -> [{type, instance}]
     var lastTimestampValue;             // Last Timestamp of real values read
     var overloading = 0;                // Overloading counter to mange the break connection
+    var pollCycle = 0;                  // Polling cycle number, an abandoned cycle sends nothing more
+    var pollingActive = false;          // A polling cycle is running
+    var lastProgress = 0;               // Last settled request of the running cycle (monotonic ms)
 
     var devices = {};                   // Devices found { id, maxApdu, segmentation, vendorId, address }
     // Many BACnet devices accept only a few concurrent transactions: limit requests per device address
@@ -115,6 +119,7 @@ function BACNETclient(_data, _logger, _events, _runtime) {
             }
             connected = false;
             working = false;
+            pollingActive = false;
             overloading = 0;
             _emitStatus('connect-off');
             _clearVarsValue();
@@ -156,30 +161,38 @@ function BACNETclient(_data, _logger, _events, _runtime) {
 
     // Wraps client.readPropertyMultiple (through the per-device limiter) into a Promise.
     this.apiFunctionWrapper = function (deviceAddress, requestArray) {
-        return deviceLimiter(_limitKey(deviceAddress), () => new Promise((res, rej) => {
+        return deviceLimiter(_limitKey(deviceAddress), () => _readMultiple(deviceAddress, requestArray));
+    }
+
+    var _readMultiple = function (deviceAddress, requestArray) {
+        return new Promise((res, rej) => {
             if (!client) return rej(new Error('not connected'));
             const t0 = Date.now();
             client.readPropertyMultiple(deviceAddress, requestArray, (err, value) => {
                 diag.request({ peer: _limitKey(deviceAddress), service: 'readPropertyMultiple', batch: requestArray.length, elapsedMs: Date.now() - t0, code: err ? String(err.message || err) : 'ok' });
                 err ? rej(err) : res(value);
             });
-        }));
+        });
     }
 
     /**
      * Read the tags of every device (batched, devices in parallel), emit values, save DAQ
      */
     this.polling = async function () {
-        if (!_checkWorking(true)) {
+        if (!_beginPolling()) {
             diag.cycle({ skipped: true });
             _emitStatus('connect-busy');
             return;
         }
         const gen = generation;
+        const cycle = ++pollCycle;
+        const isCurrent = () => gen === generation && cycle === pollCycle;
+        pollingActive = true;
+        lastProgress = performance.now();
         try {
             const ids = Object.keys(objectsMapToRead);
-            const results = await Promise.all(ids.map(id => _pollDevice(id, gen)));
-            if (gen !== generation) return;
+            const results = await Promise.all(ids.map(id => _pollDevice(id, isCurrent)));
+            if (!isCurrent()) return;
             let anyValues = false;
             for (const r of results) {
                 if (!r || !r.result.length) continue;
@@ -200,11 +213,14 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         } catch (err) {
             logger.error(`'${data.name}' polling error! ${err}`);
         } finally {
-            if (gen === generation) _checkWorking(false);
+            if (isCurrent()) {
+                pollingActive = false;
+                _checkWorking(false);
+            }
         }
     }
 
-    var _pollDevice = async function (deviceId, gen) {
+    var _pollDevice = async function (deviceId, isCurrent) {
         const device = devices[deviceId];
         const address = device ? _getDeviceAddress(device) : null;
         const objects = objectsMapToRead[deviceId] || [];
@@ -214,6 +230,10 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         }
         const t0 = Date.now();
         const replyTimes = [];
+        const track = (send) => {
+            if (!isCurrent()) return Promise.reject(new Error('cancelled'));
+            return send().finally(() => { if (isCurrent()) lastProgress = performance.now(); });
+        };
         const out = await rpm.readAll({
             objects,
             propertyId: PROP_PRESENT_VALUE,
@@ -221,17 +241,15 @@ function BACNETclient(_data, _logger, _events, _runtime) {
             apduTimeout,
             concurrency: MAX_INFLIGHT_PER_DEVICE,
             logger,
-            request: (batch) => {
+            limit: (fn) => deviceLimiter(_limitKey(address), fn),
+            request: (batch) => track(() => {
                 const t = Date.now();
-                return this_.apiFunctionWrapper(address, batch.map(o => ({ objectId: { type: o.type, instance: o.instance }, properties: [{ id: PROP_PRESENT_VALUE }] })))
+                return _readMultiple(address, batch.map(o => ({ objectId: { type: o.type, instance: o.instance }, properties: [{ id: PROP_PRESENT_VALUE }] })))
                     .then(v => { replyTimes.push(Date.now() - t); return v; });
-            },
-            readOne: (obj) => _readPropertyResponse(address, obj, PROP_PRESENT_VALUE).then(v => {
-                if (!v || !Array.isArray(v.values)) throw new Error('INVALID_DECODING: malformed ReadProperty reply');
-                return v.values;
-            })
+            }),
+            readOne: (obj) => track(() => _readValues(address, obj, PROP_PRESENT_VALUE))
         });
-        if (gen !== generation) return null;
+        if (!isCurrent()) return null;
         const result = [];
         for (const v of out.values) {
             const val = v.value;
@@ -252,7 +270,6 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         });
         return { deviceId, result };
     }
-    var this_ = this;
 
     /**
      * Load Objects (Tags) to read by polling
@@ -394,6 +411,8 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         const c = client;
         client = null;
         hubKey = null;
+        // requests of the closed client must not hold the slots of the next connection
+        deviceLimiter = bacnetSeg.createKeyedLimiter(MAX_INFLIGHT_PER_DEVICE);
         if (c) {
             try { c.close(); } catch (err) { logger.warn(`'${data.name}' close failed: ${err}`); }
         }
@@ -458,6 +477,7 @@ function BACNETclient(_data, _logger, _events, _runtime) {
                 transport = null;
             }
         }
+        patchRequestTimeout(c);
         if (typeof c.on === 'function') {
             c.on('error', (err) => {
                 diag.error('transport', { peer: `${ipInterface}:${settings.port}`, code: err && (err.code || err.message) });
@@ -485,6 +505,8 @@ function BACNETclient(_data, _logger, _events, _runtime) {
             target: settings.broadcastAddress,
             expectedIds,
             timeoutMs: Math.max(5000, parseInt(data.property.discoveryTimeout) || 0),
+            setTimeout: setStallTimeout,
+            clearTimeout: clearStallTimeout,
             readProperty: (addr, obj, prop) => _readPropertyResponse(addr, obj, prop)
         });
         pendingDiscovery = disc;
@@ -498,7 +520,7 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         devices = {};
         for (const id of Object.keys(res.devices || {})) {
             const d = res.devices[id];
-            devices[id] = Object.assign({}, d, { id: d.id !== undefined ? d.id : Number(id), name: d.name || ('DeviceId ' + id) });
+            devices[id] = Object.assign({}, d, { id: d.id !== undefined ? d.id : Number(id), name: d.name || ('DeviceId ' + id), maxObjects: MAX_OBJECTS_PER_REQUEST });
             diag.iAm({ address: d.address, deviceId: id, maxApdu: d.maxApdu, segmentation: d.segmentation, vendorId: d.vendorId, accepted: true, reason: d.probed ? 'probed' : undefined });
         }
         const perDevice = {};
@@ -569,11 +591,9 @@ function BACNETclient(_data, _logger, _events, _runtime) {
                     responseBytesPerObject: 80,
                     apduTimeout,
                     concurrency: MAX_INFLIGHT_PER_DEVICE,
-                    request: (batch) => this_.apiFunctionWrapper(address, batch.map(o => ({ objectId: { type: o.type, instance: o.instance }, properties: [{ id: PROP_OBJECT_NAME }] }))),
-                    readOne: (obj) => _readPropertyResponse(address, obj, PROP_OBJECT_NAME).then(v => {
-                        if (!v || !Array.isArray(v.values)) throw new Error('INVALID_DECODING: malformed ReadProperty reply');
-                        return v.values;
-                    })
+                    limit: (fn) => deviceLimiter(_limitKey(address), fn),
+                    request: (batch) => _readMultiple(address, batch.map(o => ({ objectId: { type: o.type, instance: o.instance }, properties: [{ id: PROP_OBJECT_NAME }] }))),
+                    readOne: (obj) => _readValues(address, obj, PROP_OBJECT_NAME)
                 });
                 for (const v of out.values) {
                     const first = Array.isArray(v.value) ? v.value[0] : v.value;
@@ -660,15 +680,27 @@ function BACNETclient(_data, _logger, _events, _runtime) {
 
     // ReadProperty through the per-device limiter, with a hard deadline so a lost callback cannot hang
     var _readPropertyResponse = function(address, bacobj, property, options) {
-        return deviceLimiter(_limitKey(address), () => new Promise((res, rej) => {
+        return deviceLimiter(_limitKey(address), () => _readPropertyNow(address, bacobj, property, options));
+    }
+
+    // ReadProperty value array, not limited (rpm-reader runs it inside the limiter)
+    var _readValues = function (address, obj, property) {
+        return _readPropertyNow(address, obj, property).then(v => {
+            if (!v || !Array.isArray(v.values)) throw new Error('INVALID_DECODING: malformed ReadProperty reply');
+            return v.values;
+        });
+    }
+
+    var _readPropertyNow = function(address, bacobj, property, options) {
+        return new Promise((res, rej) => {
             const c = client;
             if (!c) return rej(new Error('not connected'));
             let done = false;
-            const timer = setTimeout(() => { if (!done) { done = true; rej(new Error('ERR_TIMEOUT: no reply (deadline)')); } }, apduTimeout * 3 + 1000);
+            const timer = setStallTimeout(() => { if (!done) { done = true; rej(new Error('ERR_TIMEOUT: no reply (deadline)')); } }, apduTimeout * 3 + 1000);
             const cb = (err, value) => {
                 if (done) return;
                 done = true;
-                clearTimeout(timer);
+                clearStallTimeout(timer);
                 err ? rej(err) : res(value);
             };
             try {
@@ -680,7 +712,7 @@ function BACNETclient(_data, _logger, _events, _runtime) {
             } catch (err) {
                 cb(err);
             }
-        }));
+        });
     }
 
     /**
@@ -818,40 +850,39 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     }
 
     /**
-     * Update the Tags values read
+     * Update the Tags values read, return the Tags to save in DAQ (by the DAQ settings of the Tag)
      * @param {*} vars
      */
     var _updateVarsValue = async (deviceId, vars) => {
         const timestamp = new Date().getTime();
-        var someval = false;
-        var changed = {};
-        for (var index in vars) {
-            var address = vars[index].address;
-            if (requestItemsMap[deviceId][address]) {
-                var tag = requestItemsMap[deviceId][address];
-                if (!varsValue[tag.id] || varsValue[tag.id].value !== vars[index].value) {
-                    changed[tag.id] = { id: tag.id, value: vars[index].value, type: vars[index].type, daq: tag.daq };
-                    varsValue[tag.id] = changed[tag.id];
+        const tagsToSave = {};
+        for (const item of vars) {
+            const tag = requestItemsMap[deviceId] && requestItemsMap[deviceId][item.address];
+            if (!tag) continue;
+            // keep the entry between cycles: the previous raw value is needed to detect a change
+            const current = varsValue[tag.id] || (varsValue[tag.id] = { id: tag.id });
+            current.type = item.type;
+            current.daq = tag.daq;
+            current.changed = !Object.is(current.rawValue, item.rawValue);
+            current.rawValue = item.rawValue;
+            if (utils.isNullOrUndefined(item.rawValue)) {
+                current.value = null;
+            } else {
+                // the deadband compares with the previous value before scaling, which is not kept for scaled tags
+                const previous = _isScaled(tag) ? null : current.value;
+                current.value = await deviceUtils.tagValueCompose(item.rawValue, previous, tag, runtime);
+                if (this.addDaq && deviceUtils.tagDaqToSave(current, timestamp)) {
+                    tagsToSave[tag.id] = { id: tag.id, value: current.value, type: item.type, daq: tag.daq, timestamp: timestamp };
                 }
-                varsValue[tag.id].changed = varsValue[tag.id].rawValue !== vars[index].rawValue;
-                if (!utils.isNullOrUndefined(vars[index].rawValue)) {
-                    varsValue[tag.id].rawValue = vars[index].rawValue;
-                    varsValue[tag.id].value = await deviceUtils.tagValueCompose(vars[index].rawValue, varsValue[tag.id] ? varsValue[tag.id].value : null, tag, runtime);
-                    vars[index].value = varsValue[tag.id].value;
-                    if (this.addDaq && deviceUtils.tagDaqToSave(varsValue[tag.id], timestamp)) {
-                        changed[tag.id] = { id: tag.id, value: varsValue[tag.id].value, type: vars[index].type, daq: tag.daq, timestamp: timestamp };
-                        varsValue[tag.id] = changed[tag.id];
-                    }
-                    varsValue[tag.id].timestamp = timestamp;
-                }
-                varsValue[tag.id].changed = false;
-                someval = true;
+                current.timestamp = timestamp;
             }
+            current.changed = false;
         }
-        if (someval) {
-            return changed;
-        }
-        return null;
+        return tagsToSave;
+    }
+
+    var _isScaled = function (tag) {
+        return !!tag.scale && ['linear', 'convertDateTime', 'convertTickTime', 'expression'].includes(tag.scale.mode);
     }
 
     /**
@@ -899,6 +930,19 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         overloading = 0;
         working = check;
         return true;
+    }
+
+    /**
+     * Start of a polling cycle. A running cycle is never doubled while its requests still settle:
+     * a second one would only add load to a slow device. Without progress it is a bug: release it.
+     */
+    var _beginPolling = function () {
+        if (working && pollingActive && performance.now() - lastProgress < apduTimeout * 3 + 5000) {
+            overloading++;
+            logger.warn(`'${data.name}' working (polling) overload! ${overloading}`);
+            return false;
+        }
+        return _checkWorking(true);
     }
 
     /**

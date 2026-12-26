@@ -19,6 +19,8 @@
 
 'use strict';
 
+const { setStallTimeout, clearStallTimeout } = require('./stall-timer');
+
 const PDU_TYPE_MASK = 0xF0;
 const PDU_COMPLEX_ACK = 0x30;
 const PDU_SEGMENT_ACK = 0x40;
@@ -47,13 +49,12 @@ function patchSegmentation(client, options) {
 
     const drop = (key) => {
         const st = store.get(key);
-        if (st && st.timer) clearTimeout(st.timer);
+        if (st) clearStallTimeout(st.timer);
         store.delete(key);
     };
     const touch = (key, st) => {
-        if (st.timer) clearTimeout(st.timer);
-        st.timer = setTimeout(() => store.delete(key), timeoutMs);
-        if (st.timer.unref) st.timer.unref();
+        clearStallTimeout(st.timer);
+        st.timer = setStallTimeout(() => store.delete(key), timeoutMs).unref();
     };
 
     client._processSegment = function (msg, server, buffer, offset, length) {
