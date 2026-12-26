@@ -674,10 +674,27 @@ process.on('uncaughtException', function (err) {
     }
 });
 
-process.on('SIGINT', function () {
-    FUXA.stop().then(function () {
+let shuttingDown = false;
+async function shutdown() {
+    if (shuttingDown) {
         process.exit();
-    });
+    }
+    shuttingDown = true;
+    // Docker sends SIGKILL 10 seconds after SIGTERM
+    setTimeout(process.exit, 8000);
+    try {
+        await Promise.race([FUXA.stop(), new Promise(resolve => setTimeout(resolve, 3000))]);
+    } catch (err) {
+        logger.error('FUXA stop: ' + err);
+    }
+    try {
+        // write the queued DAQ values
+        await FUXA.closeStorage();
+    } catch (err) {
+        logger.error('FUXA close storage: ' + err);
+    }
     logger.info('FUXA end!');
     process.exit();
-});
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

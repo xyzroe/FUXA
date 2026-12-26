@@ -1,21 +1,42 @@
 /**
  * Module to manage the DAQ node with sqlite (a DaqNode per Device)
- * There are 2 database: 
+ * There are 2 database:
  *      1 to map all Tags/Nodes with map-id, Tag/Node-id, name and type.
  *      2 to save the Tags/Nodes values with timestamp, map-id and value.
- * The values have a Timestamp resolution of Seconds
+ *
+ * Writing: the values are queued in memory and written by one writer per node, a batch of
+ * values in one transaction. A value leaves the queue only after its transaction is committed.
+ * Reading: a separate connection, one query at a time (see sqlite-utils).
  */
 
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
-var sqlite3 = require('sqlite3').verbose();
+const sqlite = require('./sqlite-utils');
 
 const db_daqdata_prefix = 'daq-data_';
 const db_daqmap_prefix = 'daq-map_';
 const db_daqtoken = 3600000;    // 1 hour
 const archive_folder = 'archive';
+const sidecars = ['-wal', '-shm', '-journal'];
+
+const maxBatchSize = 5000;              // Values per transaction
+const defaultQueueLimit = 250000;       // Values per node hold in memory if the database can't be written
+const overloadDelay = 10000;            // Warn if the oldest queued value is waiting longer
+const retryDelayMin = 1000;
+const retryDelayMax = 30000;
+
+// Errors caused by the value itself, to repeat the insert would fail forever
+const valueErrors = ['SQLITE_TOOBIG', 'SQLITE_MISMATCH', 'SQLITE_CONSTRAINT', 'SQLITE_RANGE'];
+
+// Shared by all nodes: libuv has only 4 threads by default (used also by fs and dns),
+// a slow disk must not be able to occupy all of them.
+const writeLimiter = sqlite.createLimiter(1);
+const readLimiter = sqlite.createLimiter(2);
+
+const closingNodes = new Map();         // Nodes that are still writing/closing their files
+const archiveLists = new Map();         // Archive directory content
 
 function DaqNode(_settings, _log, _id, _currentStorate) {
 
@@ -23,79 +44,57 @@ function DaqNode(_settings, _log, _id, _currentStorate) {
     var logger = _log;                      // Application logger
     var id = _id;                           // Device id
     const currentStorage = _currentStorate  // Database to set the last value (current)
-    var initready = false;                  // Initilized flag 
-    var mapworking = false;                 // Data mapping working flag
-    var dataworking = false;                // Save data working flag
-    var db_daqmap;                          // Database of mapped data 
-    var db_daqdata;                         // Database of data
-    var daqTagsMap = {};                    // Mapped db Tags/Nodes
-    var daqNextToken = new Date().getTime();// Interval to split Database data
+    const queueLimit = settings.daqQueueLimit > 0 ? settings.daqQueueLimit : defaultQueueLimit;
+    const nodeKey = path.resolve(settings.dbDir, db_daqdata_prefix + id);
 
-    daqNextToken += (settings.daqTokenizer) ? db_daqtoken * settings.daqTokenizer : db_daqtoken * 24;
-    if (settings.daqTokenizer === 0) {
-        daqNextToken = 0;
-    } else {
-        // check database pending 
-        var pendsfile = path.join(settings.dbDir, db_daqdata_prefix + id + '_');
-        var pendsfiles = fs.readdirSync(settings.dbDir);
-        for (var i in pendsfiles) {
-            var filePath = path.join(settings.dbDir, pendsfiles[i]);
-            if (filePath.indexOf(pendsfile) === 0) {
-                _checkToArchiveDBfile(filePath);
-            }
-        }
-    }
+    var initready = false;                  // Initilized flag
+    var closed = false;
+    var closing = null;                     // Promise of close
+    var fncGetTagProp = null;
+    var db_daqmap = null;                   // Database of mapped data
+    var db_daqdata = null;                  // Database of data, connection to write
+    var db_reader = null;                   // Database of data, connection to read
+    var boundFile = null;                   // Data file with existing table, ready to read
+    var insertStmt = null;                  // Prepared insert of db_daqdata
+    var daqTagsMap = {};                    // Mapped db Tags/Nodes
+    const tagsToMap = new Map();            // Tags/Nodes with queued values but not mapped yet
+    const unknownTags = new Set();
+
+    const queue = [];                       // Values to write { ts, tagid, value }
+    var inflight = 0;                       // Values at the begin of the queue, in writing
+    var writing = null;                     // Promise of the running writer
+    var wakeup = null;                      // To interrupt the delay before retry
+    var overloaded = false;
+    var discarded = 0;
+
+    // The queries exclude the split of the database, otherwise the values that are moved
+    // to the archive would be returned twice or not at all
+    const dataLock = sqlite.createLimiter(1);
+
+    // Interval to split Database data
+    const tokenInterval = (settings.daqTokenizer === 0) ? 0 : db_daqtoken * (settings.daqTokenizer || 24);
+    var daqNextToken = tokenInterval ? Date.now() + tokenInterval : 0;
+
     // define file database
-    var suffix = (daqNextToken) ? _getDateTimeSuffix(new Date()) : '';
-    var db_daqdata_file = path.join(settings.dbDir, db_daqdata_prefix + id + '_' + suffix + '.db');
+    var db_daqdata_file = _getDataFile(Date.now());
     var db_daqmap_file = path.join(settings.dbDir, db_daqmap_prefix + id + '.db');
 
-    var db_daqmap_exists = require('fs').existsSync(db_daqmap_file);
-    var db_daqdata_exists = require('fs').existsSync(db_daqdata_file);
-    if (!db_daqmap_exists && db_daqdata_exists) {
-        // reset daq db
-        _resetDB(db_daqdata_file);
-    }
-
-    // bind database daqdata
-    _bindDaqData(db_daqdata_file).then(result => {
-        logger.info(`daqstorage.connected-to-data '${db_daqdata_file}' database`, true);
-        db_daqdata = result;
-    }).catch(function (err) {
-        if (err) {
-            logger.error(`daqstorage.connected-to-data failed! '${id}' ${err}`);
-        }
-    });
-
-    // bind database daqmap
-    _bindDaqMap(db_daqmap_file).then(result => {
-        logger.info(`daqstorage.connected-to-map '${db_daqmap_file}' database`, true);
-        db_daqmap = result;
-        _loadMap().then(result => {
-            logger.info(`daqstorage.load-map successful! '${id}'`, true);
-            initready = true;
-        }).catch(function (err) {
-            if (err) {
-                logger.error(`daqstorage.load-map failed! '${id}' ${err}`);
-            }
-        });
-    }).catch(function (err) {
-        if (err) {
-            logger.error(`daqstorage.bind-map failed! '${id}' ${err}`);
-        }
-    });
+    const initialized = _init();
 
     /**
-     * Close data and map database
+     * Write the queued values and close data and map database
      */
     this.close = function () {
-        if (db_daqmap) {
-            db_daqmap.close();
+        if (!closing) {
+            closed = true;
+            closing = _close().finally(() => {
+                if (closingNodes.get(nodeKey) === closing) {
+                    closingNodes.delete(nodeKey);
+                }
+            });
+            closingNodes.set(nodeKey, closing);
         }
-        if (db_daqdata) {
-            db_daqdata.close();
-        }
-        logger.info(`daqstorage.closed successful! '${id}'`, true);
+        return closing;
     }
 
     /**
@@ -105,182 +104,37 @@ function DaqNode(_settings, _log, _id, _currentStorate) {
         fncGetTagProp = fncgetprop;
         return this.addDaqValues;
     }
-    var fncGetTagProp = null;
 
     /**
      * Add Daq value of Tag/Node
-     * Check if the Tag/Node is mapped otherwise first add the value to data db then check if the db is to split and to archive
      */
     this.addDaqValue = function (tagid, tagvalue) {
-        if (initready) {
-            if (!daqTagsMap[tagid]) {
-                // tags is not mapped
-                var prop = fncGetTagProp(tagid);
-                if (prop && _checkMapWorking(true)) {
-                    _insertTagToMap(prop.id, prop.name, prop.type).then(function (result) {
-                        _getTagMap(prop.id, prop.name, prop.type).then(function (result) {
-                            _addTagMap(result.mapid, prop.id, prop.name);
-                        }).catch(function (err) {
-                            logger.error(`daqstorage.add-daq-value _getTagMap failed! '${id}' ${err}`);
-                        });
-                        _checkMapWorking(false);
-                    }).catch(function (err) {
-                        _checkMapWorking(false);
-                        logger.error(`daqstorage.add-daq-value _insertTagToMap failed! '${id}' ${err}`);
-                    });
-                }
-            } else {
-                if (_checkDataWorking(true)) {
-                    // check if db_daqdata are bindet
-                    if (db_daqdata) {
-                        _insertTagValue(daqTagsMap[tagid].mapid, tagvalue).then(function (lastts) {
-                            // check db tokenizer after inserted
-                            if (daqNextToken && daqNextToken < lastts) {
-                                // close data DB, open and bind the new db, rename and move the closed db 
-                                db_daqdata.close(function () {
-                                    var suffix = _getDateTimeSuffix(new Date());
-                                    var oldfile = db_daqdata_file;
-                                    db_daqdata_file = path.join(settings.dbDir, db_daqdata_prefix + id + '_' + suffix + '.db');
-                                    db_daqdata = null;
-                                    _bindDaqData(db_daqdata_file).then(result => {
-                                        logger.info(`daqstorage.add-daq-value _bindDaqData '${id}' database`, true);
-                                        daqNextToken += (settings.daqTimeToken) ? db_daqtoken * settings.daqTimeToken : db_daqtoken;
-                                        db_daqdata = result;
-                                        _archiveDBfile(oldfile, lastts);
-                                        _checkDataWorking(false);
-                                    }).catch(function (err) {
-                                        _checkDataWorking(false);
-                                        logger.error(`daqstorage.add-daq-value _bindDaqData failed! '${id}' ${err}`);
-                                    });
-                                });
-                            } else {
-                                _checkDataWorking(false);
-                            }
-                        }).catch(function (err) {
-                            _checkDataWorking(false);
-                        });
-                    } else {
-                        // some things was wrong by tokenize...try to bind the db_daqdata 
-                        _bindDaqData(db_daqdata_file).then(result => {
-                            logger.info(`daqstorage.add-daq-value _bindDaqData '${db_daqmap_file}' database`, true);
-                            db_daqdata = result;
-                            _checkDataWorking(false);
-                        }).catch(function (err) {
-                            _checkDataWorking(false);
-                            logger.error(`daqstorage.add-daq-value _bindDaqData failed! '${id}' ${err}`);
-                        });
-                    }
-                }
-            }
-        }
+        _enqueue(tagid, tagvalue, Date.now());
+        _startWriter();
     }
 
     /**
-     * Add Daq value of Tag/Node
-     * Check if the Tag/Node is mapped otherwise first add the value to data db then check if the db is to split and to archive
+     * Add Daq values of Tags/Nodes
+     * The values are queued, the writer map the Tags/Nodes and check if the db is to split and to archive
      */
     this.addDaqValues = function (tags, deviceName, deviceId) {
-        if (initready) {
-            if (db_daqdata) {
-                var addMapfnc = [];
-                var addDaqfnc = [];
-                var dataToRestore = [];
-                // prepare functions
-                for (var tagid in tags) {
-                    const tag = tags[tagid];
-                    if (!tag.daq) {
-                        continue;
-                    }
-                    if (tag.daq.restored) {
-                        dataToRestore.push({id: tag.id, deviceId: deviceId, value: tag.value});
-                    }
-                    if (!tag.daq.enabled) {
-                        continue;
-                    }
-
-                    if (!daqTagsMap[tagid]) {
-                        var prop = fncGetTagProp(tagid);
-                        if (prop) {
-                            addMapfnc.push(_insertTagToMap(prop.id, prop.name, prop.type));
-                        }
-                    } else {
-                        addDaqfnc.push(_insertTagValue(daqTagsMap[tagid].mapid, tag.value));
-                    }
-                }
-                // check function to insert in map            
-                if (addMapfnc.length > 0) {
-                    Promise.all(addMapfnc).then(result => {
-                        logger.info(`daqstorage.add-daq-values _insertTagToMap '${id}' ${result}`, true);
-                        for (var idx = 0; idx < result.length; idx++) {
-                            _getTagMap(result[idx]).then(function (result) {
-                                _addTagMap(result.mapid, result.id, result.name);
-                            }).catch(function (err) {
-                                logger.error(`daqstorage.add-daq-value _getTagMap failed! '${id}' ${err}`);
-                            });
-                        }
-                    }, reason => {
-                        if (reason && reason.stack) {
-                            logger.error(`daqstorage.add-daq-value _insertTagToMap failed! '${id}' ${reason.stack}`);
-                        } else {
-                            logger.error(`daqstorage.add-daq-value _insertTagToMap failed! '${id}' ${reason}`);
-                        }
-                        _checkDataWorking(false);
-                    });
-                } 
-                // check function to add daq data
-                if (addDaqfnc.length > 0) {
-                    if (_checkDataWorking(true)) {
-                        Promise.all(addDaqfnc).then(result => {
-                            // check db tokenizer after inserted
-                            var lastts = 0 || result[0];
-                            if (daqNextToken && daqNextToken < lastts) {
-                                // close data DB, open and bind the new db, rename and move the closed db
-                                db_daqdata.close(function () {
-                                    var suffix = _getDateTimeSuffix(new Date());
-                                    var oldfile = db_daqdata_file;
-                                    db_daqdata_file = path.join(settings.dbDir, db_daqdata_prefix + id + '_' + suffix + '.db');
-                                    db_daqdata = null;
-                                    _bindDaqData(db_daqdata_file).then(result => {
-                                        logger.info(`daqstorage.add-daq-values '${db_daqmap_file}' database`, true);
-                                        daqNextToken += (settings.daqTimeToken) ? db_daqtoken * settings.daqTimeToken : db_daqtoken;
-                                        db_daqdata = result;
-                                        _archiveDBfile(oldfile, lastts);
-                                        _checkDataWorking(false);
-                                    }).catch(function (err) {
-                                        _checkDataWorking(false);
-                                        logger.error(`daqstorage.add-daq-values _bindDaqData failed! '${id}' ${err}`);
-                                    });
-                                });
-                            } else {
-                                _checkDataWorking(false);
-                            }
-                        }, reason => {
-                            if (reason && reason.stack) {
-                                logger.error(`daqstorage.add-daq-values addDaqfnc failed! '${id}' ${reason.stack}`);
-                            } else {
-                                logger.error(`daqstorage.add-daq-values addDaqfnc failed! '${id}' ${reason}`);
-                            }
-                            _checkDataWorking(false);
-                        });
-                    } else {
-                        // overload: attach no-op catch handlers to prevent UnhandledPromiseRejection
-                        addDaqfnc.forEach(function (p) { p.catch(function () {}); });
-                    }
-                }
-                if (dataToRestore.length && currentStorage) {
-                    currentStorage.setValues(dataToRestore);
-                }
-            } else {
-                // some things was wrong by tokenize...try to bind the db_daqdata 
-                _bindDaqData(db_daqdata_file).then(result => {
-                    logger.info(`daqstorage.add-daq-values '${db_daqmap_file}' database`, true);
-                    db_daqdata = result;
-                    _checkDataWorking(false);
-                }).catch(function (err) {
-                    _checkDataWorking(false);
-                    logger.error(`daqstorage.add-daq-values _bindDaqData failed! '${id}' ${err}`);
-                });
+        const dataToRestore = [];
+        const ts = Date.now();
+        for (const tagid in tags) {
+            const tag = tags[tagid];
+            if (!tag.daq) {
+                continue;
             }
+            if (tag.daq.restored) {
+                dataToRestore.push({id: tag.id, deviceId: deviceId, value: tag.value});
+            }
+            if (tag.daq.enabled) {
+                _enqueue(tagid, tag.value, ts);
+            }
+        }
+        _startWriter();
+        if (initready && dataToRestore.length && currentStorage) {
+            currentStorage.setValues(dataToRestore);
         }
     }
 
@@ -294,381 +148,565 @@ function DaqNode(_settings, _log, _id, _currentStorate) {
     /**
      * Return array of timeserie <timestamp, value>
      */
-    this.getDaqValue = function (tagid, fromts, tots) {
-        return new Promise(function (resolve, reject) {
-            if (daqTagsMap[tagid]) {
-                var result = [];
-                // search in current db
-                _getTagValues(db_daqdata, daqTagsMap[tagid].mapid, fromts, tots).then(function (rows) {
-                    // search in archive
-                    var archivefiles = _getArchiveFiles(id, fromts, tots);
-                    var dbfncs = [];
-                    archivefiles.forEach(file => {
-                        dbfncs.push(_bindAndGetTagValues(file, daqTagsMap[tagid].mapid, fromts, tots));
-                    });
-                    Promise.all(dbfncs).then(values => {
-                        for (var i = 0; i < values.length; i++) {
-                            result = result.concat(values[i]);
-                        }
-                        result = result.concat(rows);
-                        resolve(result);
-                    }, reason => {
-                        if (reason.stack) {
-                            logger.error(`daqstorage.get-daq-value failed! '${id}' ${reason.stack}`);
-                        } else {
-                            logger.error(`daqstorage.get-daq-value failed! '${id}' ${reason}`);
-                        }
-                        reject(reason);
-                    });
-                }).catch(function (err) {
-                    logger.error(`daqstorage.get-daq-value _getTagValues failed! '${id}' ${err}`);
-                    reject(err);
-                });
-            } else {
-                reject('tag id ' + tagid + ' not found!');
-            }
-        });
-    }
-
-    /**
-     * Used to manage the async add Tag/Node in map db (that not overloading)
-     * @param {*} check 
-     */
-    var _checkMapWorking = function (check) {
-        if (check && mapworking) {
-            logger.warn(`daqstorage.mapping-overload! '${id}'`);
-            return false;
+    this.getDaqValue = async function (tagid, fromts, tots) {
+        if (!daqTagsMap[tagid]) {
+            throw 'tag id ' + tagid + ' not found!';
         }
-        mapworking = check;
-        return true;
-    }
-
-    /**
-     * Used to manage the async add Tag/Node in data db (that not overloading)
-     * @param {*} check 
-     */
-    var _checkDataWorking = function (check) {
-        if (check && dataworking) {
-            logger.warn(`daqstorage.data-overload! '${id}'`);
-            return false;
-        }
-        dataworking = check;
-        return true;
-    }
-
-    /**
-     * Bind the map database by create the table if not exist
-     * @param {*} dbfile 
-     */
-    function _bindDaqMap(dbfile) {
-        return new Promise(function (resolve, reject) {
-            try {
-                var db = new sqlite3.Database(dbfile, function (err) {
-                    if (err) {
-                        logger.error(`daqstorage.bind-daq-map error! '${id}' ${err}`);
-                        reject();
+        const mapid = daqTagsMap[tagid].mapid;
+        try {
+            return await dataLock(async () => {
+                const result = [];
+                const append = rows => {
+                    for (const row of rows) {
+                        result.push(row);
                     }
-                    logger.info(`daqstorage.bind-daq-map '${dbfile}' database`, true);
-                });
-                db.serialize(function () {
-                    db.run("CREATE TABLE if not exists data (mapid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, name TEXT, type TEXT)", function (err) {
-                        if (err) {
-                            logger.error(`daqstorage.bind-daq-map-to-create-table error! '${id}' ${err}`);
-                            reject();
-                        } else {
-                            resolve(db);
-                        }
-                    });
-                });
-            } catch (err) {
-                reject(err);
+                };
+                for (const file of await _getArchiveFiles(fromts, tots)) {
+                    append(await readLimiter(() => _readArchive(file, mapid, fromts, tots)));
+                }
+                append(await readLimiter(() => _readCurrent(mapid, fromts, tots)));
+                return result;
+            });
+        } catch (err) {
+            logger.error(`daqstorage.get-daq-value failed! '${id}' ${err && err.stack || err}`);
+            throw err;
+        }
+    }
+
+    async function _init() {
+        // the previous node of the same device (project reload) has to release the files
+        await closingNodes.get(nodeKey);
+        try {
+            if (!fs.existsSync(db_daqmap_file) && fs.existsSync(db_daqdata_file)) {
+                // reset daq db, the values can't be assigned without map
+                await _removeDBfile(db_daqdata_file);
             }
-        });
+            await writeLimiter(async () => {
+                await _bindMap();
+                await _bindData();
+            });
+        } catch (err) {
+            // the writer will try again
+            logger.error(`daqstorage.init failed! '${id}' ${err}`);
+        }
+        if (tokenInterval) {
+            await writeLimiter(_archivePendingFiles);
+        }
+    }
+
+    async function _close() {
+        await initialized;
+        if (wakeup) {
+            wakeup();
+        }
+        await writing;
+        while (queue.length && await _write()) {
+            // last chance after an error
+        }
+        if (queue.length) {
+            logger.error(`daqstorage.close '${id}' ${queue.length} values not saved!`);
+            queue.length = 0;
+        }
+        await dataLock(_closeReader);
+        await _closeData();
+        if (db_daqmap) {
+            await sqlite.close(db_daqmap).catch(err => logger.error(`daqstorage.close map failed! '${id}' ${err}`));
+            db_daqmap = null;
+        }
+        logger.info(`daqstorage.closed successful! '${id}'`, true);
+    }
+
+    function _enqueue(tagid, value, ts) {
+        if (closed) {
+            if (!discarded++) {
+                logger.warn(`daqstorage.add-daq-values '${id}' is closed, values ignored`);
+            }
+            return;
+        }
+        if (!daqTagsMap[tagid] && !tagsToMap.has(tagid)) {
+            const prop = fncGetTagProp && fncGetTagProp(tagid);
+            if (!prop) {
+                if (!unknownTags.has(tagid)) {
+                    unknownTags.add(tagid);
+                    logger.warn(`daqstorage.add-daq-values '${id}' unknown tag '${tagid}', values ignored`);
+                }
+                return;
+            }
+            tagsToMap.set(tagid, prop);
+        }
+        // the caller can reuse the buffer before the value is written
+        queue.push({ ts, tagid, value: Buffer.isBuffer(value) ? Buffer.from(value) : value });
+    }
+
+    function _startWriter() {
+        if (!queue.length) {
+            return;
+        }
+        if (queue.length > queueLimit) {
+            // free some space more, to not move the whole queue at every call
+            const count = Math.min(queue.length - inflight, queue.length - queueLimit + Math.floor(queueLimit / 100));
+            queue.splice(inflight, count);
+            discarded += count;
+            logger.error(`daqstorage.data-lost! '${id}' queue limit of ${queueLimit} values reached, ${count} oldest values discarded (${discarded} in total)`);
+        }
+        if (!overloaded && Date.now() - queue[0].ts > overloadDelay) {
+            overloaded = true;
+            logger.warn(`daqstorage.data-overload! '${id}' ${queue.length} values queued`);
+        }
+        if (!writing && !closed) {
+            writing = _writer().finally(() => {
+                writing = null;
+                _startWriter();     // values added in the meantime
+            });
+        }
+    }
+
+    /**
+     * Write until the queue is empty, by errors try again with increasing delay
+     */
+    async function _writer() {
+        await initialized;
+        let delay = retryDelayMin;
+        while (queue.length) {
+            if (await _write()) {
+                delay = retryDelayMin;
+            } else {
+                if (closed) {
+                    return;
+                }
+                await new Promise(resolve => {
+                    const timer = setTimeout(resolve, delay);
+                    wakeup = () => {
+                        clearTimeout(timer);
+                        resolve();
+                    };
+                });
+                wakeup = null;
+                if (closed) {
+                    return;
+                }
+                delay = Math.min(delay * 2, retryDelayMax);
+            }
+        }
+        if (overloaded) {
+            overloaded = false;
+            logger.info(`daqstorage.data-overload '${id}' finished, all values saved`, true);
+        }
+    }
+
+    /**
+     * Write a batch and split the database if needed
+     */
+    async function _write() {
+        try {
+            await writeLimiter(async () => {
+                await _bindMap();
+                await _bindData();
+                const lastts = await _writeBatch();
+                // check db tokenizer after inserted
+                if (daqNextToken && daqNextToken < lastts) {
+                    await _splitData();
+                }
+            });
+            return true;
+        } catch (err) {
+            logger.error(`daqstorage.add-daq-values failed! '${id}' ${queue.length} values queued to try again: ${err && err.stack || err}`);
+            return false;
+        }
+    }
+
+    async function _writeBatch() {
+        const batch = queue.slice(0, maxBatchSize);
+        inflight = batch.length;
+        try {
+            await _mapTags(batch);
+            await sqlite.exec(db_daqdata, 'BEGIN IMMEDIATE');
+            const results = await sqlite.runEach(insertStmt,
+                batch.map(item => [item.ts, daqTagsMap[item.tagid].mapid, item.value]));
+            const invalid = [];
+            results.forEach((result, index) => {
+                if (result.error) {
+                    if (!valueErrors.includes(result.error.code)) {
+                        throw result.error;
+                    }
+                    invalid.push(`${batch[index].tagid}: ${result.error}`);
+                }
+            });
+            await sqlite.exec(db_daqdata, 'COMMIT');
+            queue.splice(0, batch.length);
+            if (invalid.length) {
+                logger.error(`daqstorage.add-daq-values '${id}' ${invalid.length} values refused by the database, ${invalid[0]}`);
+            }
+        } catch (err) {
+            // closing the connection roll back the transaction, the next write open it again
+            await _closeData();
+            throw err;
+        } finally {
+            inflight = 0;
+        }
+        return batch.reduce((last, item) => Math.max(last, item.ts), 0);
+    }
+
+    /**
+     * Insert the new Tags/Nodes of the batch in map database
+     */
+    async function _mapTags(batch) {
+        const tagsid = new Set();
+        for (const item of batch) {
+            if (!daqTagsMap[item.tagid]) {
+                tagsid.add(item.tagid);
+            }
+        }
+        if (!tagsid.size) {
+            return;
+        }
+        const tags = Array.from(tagsid, tagid => ({ tagid, prop: tagsToMap.get(tagid) }));
+        let stmt;
+        try {
+            await sqlite.exec(db_daqmap, 'BEGIN IMMEDIATE');
+            stmt = await sqlite.prepare(db_daqmap, 'INSERT INTO data (id, name, type) VALUES (?, ?, ?)');
+            const results = await sqlite.runEach(stmt, tags.map(({ tagid, prop }) => [tagid, prop.name, prop.type]));
+            const failed = results.find(result => result.error);
+            if (failed) {
+                throw failed.error;
+            }
+            await sqlite.finalize(stmt);
+            stmt = null;
+            await sqlite.exec(db_daqmap, 'COMMIT');
+            tags.forEach(({ tagid, prop }, index) => {
+                _addTagMap(results[index].lastID, tagid, prop.name);
+                tagsToMap.delete(tagid);
+            });
+            logger.info(`daqstorage.add-daq-values '${id}' ${tags.length} tags added to map`, true);
+        } catch (err) {
+            if (stmt) {
+                await sqlite.finalize(stmt);
+            }
+            await sqlite.close(db_daqmap).catch(() => {});
+            db_daqmap = null;
+            throw err;
+        }
+    }
+
+    /**
+     * Bind the map database by create the table if not exist and load the map.
+     * It keep the default journal and full sync: it is written only for new Tags/Nodes and
+     * a lost mapping would assign the saved values to another Tag/Node.
+     */
+    async function _bindMap() {
+        if (db_daqmap) {
+            return;
+        }
+        const db = await sqlite.open(db_daqmap_file);
+        try {
+            db.configure('busyTimeout', 5000);
+            await sqlite.exec(db, 'CREATE TABLE if not exists data (mapid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, name TEXT, type TEXT)');
+            logger.info(`daqstorage.connected-to-map '${db_daqmap_file}' database`, true);
+            for (const row of await sqlite.all(db, 'SELECT mapid, id, name, type FROM data')) {
+                _addTagMap(row.mapid, row.id, row.name);
+            }
+        } catch (err) {
+            await sqlite.close(db).catch(() => {});
+            throw err;
+        }
+        db_daqmap = db;
+        initready = !!db_daqdata;
+        logger.info(`daqstorage.load-map successful! '${id}'`, true);
     }
 
     /**
      * Bind the data database by create the table if not exist
-     * @param {*} dbfile 
      */
-    function _bindDaqData(dbfile) {
-        return new Promise(function (resolve, reject) {
-            try {
-                var db = new sqlite3.Database(dbfile, function (err) {
-                    if (err) {
-                        logger.error(`daqstorage.bind-daq-data error! '${id}' ${err}`);
-                        return reject(err);
-                    }
-                    logger.info(`daqstorage.bind-daq-data '${dbfile}' database`, true);
-                    db.serialize(function () {
-                        db.run("CREATE TABLE if not exists data (dt INTEGER, id INTEGER, value TEXT)", function (err) {
-                            if (err) {
-                                logger.error(`daqstorage.bind-daq-data-to-create-table error! '${id}' ${err}`);
-                                db.close();
-                                reject(err);
-                            } else {
-                                resolve(db);
-                            }
-                        });
-                    });
-                });
-            } catch (err) {
-                reject(err);
+    async function _bindData() {
+        if (db_daqdata) {
+            return;
+        }
+        const db = await sqlite.open(db_daqdata_file);
+        try {
+            const journal = await sqlite.setFastJournal(db);
+            if (journal !== 'wal') {
+                logger.warn(`daqstorage.bind-daq-data '${id}' WAL not supported, journal mode '${journal}'`);
             }
+            // every batch write to an index page per Tag/Node
+            await sqlite.exec(db, 'PRAGMA cache_size = -8000');
+            await sqlite.exec(db, 'CREATE TABLE if not exists data (dt INTEGER, id INTEGER, value TEXT)');
+            boundFile = db_daqdata_file;
+            try {
+                // with the value, otherwise each row has to be read from another page of the table
+                await sqlite.exec(db, 'CREATE INDEX if not exists data_id_dt ON data (id, dt, value)');
+            } catch (err) {
+                logger.warn(`daqstorage.bind-daq-data '${id}' create index failed, history queries will be slow: ${err}`);
+            }
+            insertStmt = await sqlite.prepare(db, 'INSERT INTO data (dt, id, value) VALUES (?, ?, ?)');
+        } catch (err) {
+            await sqlite.close(db).catch(() => {});
+            throw err;
+        }
+        db_daqdata = db;
+        initready = !!db_daqmap;
+        logger.info(`daqstorage.connected-to-data '${db_daqdata_file}' database`, true);
+    }
+
+    async function _closeData() {
+        const db = db_daqdata;
+        const stmt = insertStmt;
+        db_daqdata = null;
+        insertStmt = null;
+        if (stmt) {
+            await sqlite.finalize(stmt);
+        }
+        if (db) {
+            await sqlite.close(db).catch(err => logger.error(`daqstorage.close data failed! '${id}' ${err}`));
+        }
+    }
+
+    async function _closeReader() {
+        const db = db_reader;
+        db_reader = null;
+        if (db) {
+            await sqlite.close(db).catch(err => logger.error(`daqstorage.close reader failed! '${id}' ${err}`));
+        }
+    }
+
+    /**
+     * Close the data DB, rename and move it to the archive, open and bind the new db
+     */
+    async function _splitData() {
+        await dataLock(async () => {
+            await _closeReader();
+            await _closeData();
+            const oldfile = db_daqdata_file;
+            // values still in queue are older than the new file
+            const start = queue.length ? Math.min(Date.now(), queue[0].ts) : Date.now();
+            db_daqdata_file = _getDataFile(start);
+            daqNextToken = start + tokenInterval;
+            if (oldfile !== db_daqdata_file) {
+                await _archivePendingFiles();
+            }
+            await _bindData();
         });
     }
 
     /**
-     * Move the db file to archive folder.
-     * Open the db take the last data and rename the file with the start and last data time
-     * @param {*} dbfile 
+     * Move the data files that are not in use to the archive: by split, after restart or
+     * if it was not possible before
      */
-    function _checkToArchiveDBfile(dbfile) {
-        if (dbfile.indexOf('-journal') !== -1) {
-            // delete pending db journal
-            try {
-                fs.unlinkSync(dbfile);
-                logger.info(`daqstorage.check-to-archive-db-file '${dbfile}' pending db journal deleted!`, true);
-            } catch (e) { 
-                console.error(e);
+    async function _archivePendingFiles() {
+        const current = path.basename(db_daqdata_file);
+        let files = [];
+        try {
+            files = (await fs.promises.readdir(settings.dbDir)).filter(file => _isDataFile(file));
+        } catch (err) {
+            logger.error(`daqstorage.check-to-archive-db-file error! '${id}' ${err}`);
+        }
+        for (const file of files) {
+            if (file === current) {
+                continue;
             }
-        } else {
-            _bindDaqData(dbfile).then(result => {
-                logger.info(`daqstorage.check-to-archive-db-file '${dbfile}'`, true);
-                _getLastTagValue(result).then(lastrow => {
-                    result.close(function () {
-                        // rename and move to archive
-                        if (lastrow) {
-                            var filearchived = _archiveDBfile(dbfile, lastrow.dt);
-                            logger.info(`daqstorage.check-to-archive-db-file '${filearchived}'`, true);
-                        } else {
-                            // delete void db
-                            try {
-                                fs.unlinkSync(dbfile);
-                                logger.info(`daqstorage.check-to-archive-db-file '${dbfile}' database deleted!`, true);
-                            } catch (e) { 
-                                console.error(e);
-                            }
-                        }
-                    });
-                }).catch(function (err) {
-                    logger.error(`daqstorage.check-to-archive-db-file error! '${id}' ${err}`);
-                });
-            }).catch(function (err) {
-                logger.error(`daqstorage.check-to-archive-db-file error! '${id}' ${err}`);
-            });
+            const dbfile = path.join(settings.dbDir, file);
+            try {
+                await _archiveDBfile(dbfile);
+            } catch (err) {
+                logger.error(`daqstorage.check-to-archive-db-file error! '${dbfile}' ${err}`);
+            }
         }
     }
 
-    function _getArchiveFiles(id, fromts, tots) {
+    function _isDataFile(file) {
+        // exact device id, 'daq-data_a_' is also the begin of the files of device 'a_b'
+        const prefix = db_daqdata_prefix + id + '_';
+        return file.startsWith(prefix) && /^(\d{14})?\.db$/.test(file.substring(prefix.length));
+    }
+
+    function _getDataFile(ts) {
+        const suffix = tokenInterval ? _getDateTimeSuffix(new Date(ts)) : '';
+        return path.join(settings.dbDir, db_daqdata_prefix + id + '_' + suffix + '.db');
+    }
+
+    /**
+     * Move the db file to archive folder.
+     * Open the db (after a crash sqlite recover the pending journal or wal), take the last data
+     * and rename the file with the start and last data time
+     * @param {*} dbfile
+     */
+    async function _archiveDBfile(dbfile) {
+        const db = await sqlite.open(dbfile, sqlite.OPEN_READWRITE);
+        let lastrow;
+        try {
+            db.configure('busyTimeout', 5000);
+            await sqlite.exec(db, 'CREATE TABLE if not exists data (dt INTEGER, id INTEGER, value TEXT)');
+            // the rows are in order of time, except by changes of the system clock
+            lastrow = await sqlite.get(db, 'SELECT max(dt) AS dt FROM (SELECT dt FROM data ORDER BY rowid DESC LIMIT 10000)');
+            // write the wal in the database and remove it, the archive is only one file
+            await sqlite.get(db, 'PRAGMA journal_mode = DELETE');
+        } finally {
+            await sqlite.close(db);
+        }
+        if (fs.existsSync(dbfile + '-wal') && fs.statSync(dbfile + '-wal').size) {
+            throw new Error('database in use by another process, try again later');
+        }
+        if (!lastrow || lastrow.dt === null) {
+            await _removeDBfile(dbfile);
+            return;
+        }
         const archive = path.resolve(settings.dbDir, archive_folder);
-        var result = [];
-        if (fs.existsSync(archive)) {
-            fs.readdirSync(archive).forEach(file => {
-                const fromTo = _suffixToTimestamp(file);
-                const devicePrefix = file.split('_').slice(0, -2).join('_');
-                if (devicePrefix === db_daqdata_prefix + id && fromTo && fromTo.from <= tots && fromTo.to >= fromts) {
-                    result.push(path.join(archive, file));
-                }
-            });
-            result.sort();
+        await fs.promises.mkdir(archive, { recursive: true });
+        const name = path.join(archive, path.basename(dbfile, '.db') + '_' + _getDateTimeSuffix(new Date(lastrow.dt)));
+        let filearchived = name + '.db';
+        for (let i = 1; fs.existsSync(filearchived); i++) {
+            filearchived = `${name}-${i}.db`;
         }
-        return result;
+        await fs.promises.rename(dbfile, filearchived);
+        archiveLists.delete(archive);
+        logger.info(`daqstorage.check-to-archive-db-file '${filearchived}'`, true);
     }
 
-    function _archiveDBfile(dbfile, ts) {
-        var suffix = _getDateTimeSuffix(new Date(ts));
-        var archive = path.resolve(settings.dbDir, archive_folder);
-        if (!fs.existsSync(archive)) {
-            fs.mkdirSync(archive);
+    async function _removeDBfile(dbfile) {
+        for (const file of [dbfile, ...sidecars.map(ext => dbfile + ext)]) {
+            await fs.promises.rm(file, { force: true });
         }
-        var dbfilenew = path.join(archive, path.basename(dbfile, path.extname(dbfile))) + '_' + suffix + path.extname(dbfile);
+        logger.info(`daqstorage.remove-db-file '${dbfile}' database deleted!`, true);
+    }
+
+    async function _getArchiveFiles(fromts, tots) {
+        const archive = path.resolve(settings.dbDir, archive_folder);
+        const device = db_daqdata_prefix + id;
+        // the time in the file name is without milliseconds
+        return (await _listArchive(archive))
+            .filter(file => file.device === device && file.from <= tots && file.to + 999 >= fromts)
+            .map(file => path.join(archive, file.name));
+    }
+
+    async function _readCurrent(mapid, fromts, tots) {
+        if (closed) {
+            throw new Error('daq node is closed');
+        }
+        if (boundFile !== db_daqdata_file) {
+            return [];      // not created yet
+        }
         try {
-            fs.renameSync(dbfile, dbfilenew);
+            if (!db_reader) {
+                db_reader = await sqlite.open(db_daqdata_file, sqlite.OPEN_READONLY);
+                db_reader.configure('busyTimeout', 5000);
+            }
+            return await _getTagValues(db_reader, mapid, fromts, tots);
         } catch (err) {
-            console.error(err);
+            await _closeReader();
+            throw err;
         }
-        return dbfilenew;
     }
 
-    function _getDateTimeSuffix(dt) {
-        var yyyy = dt.getFullYear();
-        var mm = dt.getMonth() + 1;
-        var dd = dt.getDate();
-        if (dd < 10) {
-            dd = '0' + dd;
-        }
-        if (mm < 10) {
-            mm = '0' + mm;
-        }
-        var HH = dt.getHours();
-        var MM = dt.getMinutes();
-        var SS = dt.getSeconds();
-        if (HH < 10) {
-            HH = '0' + HH;
-        }
-        if (MM < 10) {
-            MM = '0' + MM;
-        }
-        if (SS < 10) {
-            SS = '0' + SS;
-        }
-        return '' + yyyy + mm + dd + HH + MM + SS;
-    }
-
-    function _resetDB(file) {
+    async function _readArchive(dbfile, mapid, fromts, tots) {
+        let db;
         try {
-            fs.unlinkSync(file);
-            logger.info(`daqstorage._resetDB '${file}' file of database deleted!`, true);
+            // not read only: an archive of a previous version can have a journal to recover
+            db = await sqlite.open(dbfile, sqlite.OPEN_READWRITE);
         } catch (err) {
-            console.error(err);
+            if (!fs.existsSync(dbfile)) {
+                return [];      // removed by retention
+            }
+            throw err;
+        }
+        try {
+            return await _getTagValues(db, mapid, fromts, tots);
+        } finally {
+            await sqlite.close(db);
         }
     }
 
-    function _loadMap() {
-        daqTagsMap = {};
-        return new Promise(function (resolve, reject) {
-            db_daqmap.all("SELECT mapid, id, name, type FROM data", function (err, rows) {
-                if (err) {
-                    reject(err);
-                }
-                else if (rows) {
-                    for (var idx = 0; idx < rows.length; idx++) {
-                        var row = rows[idx];
-                        _addTagMap(row.mapid, row.id, row.name);
-                        // cfg.push({ id: row.mapid, name: row.name, interval_range: row.interval_range, interval: row.interval, sample_range: row.sample_range, samples: row.samples, enabled: row.enabled, divisor: row.divisor, value: null });
-
-                    }
-                }
-                resolve(true);
-            });
-        });
-    }
-
-    function _getTagMap(id) {
-        return new Promise(function (resolve, reject) {
-            var sql = "SELECT mapid, id, name, type FROM data WHERE id = ?";
-            db_daqmap.get(sql, [id], function (err, row) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(row);
-                }
-            });
-        });
-    }
-
-    function _insertTagToMap(tagid, name, type) {
-        return new Promise(function (resolve, reject) {
-            var sqlRequest = "INSERT INTO data (id, name, type) VALUES (?, ?, ?)";
-            db_daqmap.run(sqlRequest, [tagid, name, type], function (err) {
-                if (err !== null) {
-                    reject(err);
-                } else {
-                    resolve(tagid);
-                }
-            });
-        });
-    }
-
-    function _getLastTagValue(db) {
-        return new Promise(function (resolve, reject) {
-            var sql = "SELECT dt FROM data ORDER BY dt DESC LIMIT 1";
-            db.get(sql, [], function (err, row) {
-                if (err) {
-                    console.error(err);
-                    reject(err);
-                } else {
-                    resolve(row);
-                }
-            });
-        });
-    }
-
-    function _bindAndGetTagValues(dbfile, id, fromts, tots) {
-        return new Promise(function (resolve, reject) {
-            _bindDaqData(dbfile).then(result => {
-                _getTagValues(result, id, fromts, tots).finally(() => {
-                    result.close();
-                }).then(rows => {
-                    resolve(rows);
-                }).catch(function (err) {
-                    reject(err);
-                });
-            }).catch(function (err) {
-                reject(err);
-            });
-        });
-    }
-
-    function _getTagValues(db, id, fromts, tots) {
-        return new Promise(function (resolve, reject) {
-            const booleanMapping = { "true": true, "false": false };
-            var sql = "SELECT dt, value FROM data WHERE id = ? AND dt BETWEEN ? and ? ORDER BY dt ASC";
-            db.all(sql, [id, fromts, tots], function (err, rows) {
-                if (err) {
-                    console.error(err);
-                    reject(err);
-                } else {
-                    for (var i = 0; i < rows.length; i++) {
-                        rows[i].value =  Object.prototype.hasOwnProperty.call(booleanMapping, rows[i].value) ? booleanMapping[rows[i].value] : rows[i].value;
-                    }
-                    resolve(rows);
-                }
-            });
-        });
-    }
-
-    function _insertTagValue(mapid, value) {
-        return new Promise(function (resolve, reject) {
-            var ts = new Date().getTime();
-            var sqlRequest = "INSERT INTO data (dt, id, value) VALUES (?, ?, ?)";
-            db_daqdata.run(sqlRequest, [ts, mapid, value], function (err) {
-                if (err !== null) {
-                    reject(err);
-                }
-                else {
-                    resolve(ts);
-                }
-            });
-        });
-    }
-
-    function _addTagMap(mapid, id, name) {
-        if (daqTagsMap[id]) {
-            return false;
+    async function _getTagValues(db, mapid, fromts, tots) {
+        const rows = await sqlite.all(db, 'SELECT dt, value FROM data WHERE id = ? AND dt BETWEEN ? and ? ORDER BY dt, rowid', [mapid, fromts, tots]);
+        for (const row of rows) {
+            if (row.value === 'true') {
+                row.value = true;
+            } else if (row.value === 'false') {
+                row.value = false;
+            }
         }
-        daqTagsMap[id] = { mapid: mapid, name: name };
-        return true;
+        return rows;
     }
 
-    return true;
+    function _addTagMap(mapid, tagid, name) {
+        if (!daqTagsMap[tagid]) {
+            daqTagsMap[tagid] = { mapid: mapid, name: name };
+        }
+    }
 }
 
 /**
- * Check and remove old data
+ * Return the parsed file names of the archive, read the directory only if it is changed
  */
-function checkRetention(dtlimit, dbDir, callbackRemoved, callbackError) {
-    var archiveDir = path.resolve(dbDir, archive_folder);
-    if (fs.existsSync(archiveDir)) {
-        var files = fs.readdirSync(archiveDir);
-        files.forEach(file => {
-            const fromTo = _suffixToTimestamp(file);
-            if (fromTo && fromTo.from < dtlimit.getTime()) {
-                try {
-                    fs.unlink(path.join(archiveDir, file), (err) => {
-                        if (err && callbackError) {
-                            callbackError(`daqstorage.checkRetention remove file ${file} failed! ${err}`);
-                        }
-                    });
-                    if (callbackRemoved) {
-                        callbackRemoved(file);
-                    }
-                } catch (error) {
-                    console.error(error);
-                 }
-            }
-        });
+async function _listArchive(archive) {
+    let mtime;
+    try {
+        mtime = (await fs.promises.stat(archive)).mtimeMs;
+    } catch (err) {
+        return [];      // nothing archived yet
     }
+    const cached = archiveLists.get(archive);
+    if (cached && cached.mtime === mtime) {
+        return cached.files;
+    }
+    const files = [];
+    for (const name of (await fs.promises.readdir(archive)).sort()) {
+        const range = name.endsWith('.db') && _suffixToTimestamp(name);
+        if (range) {
+            files.push({ name, device: name.split('_').slice(0, -2).join('_'), from: range.from, to: range.to });
+        }
+    }
+    archiveLists.set(archive, { mtime, files });
+    return files;
+}
+
+/**
+ * Check and remove old data: files with all values older than the limit
+ */
+async function checkRetention(dtlimit, dbDir, callbackRemoved, callbackError) {
+    const archive = path.resolve(dbDir, archive_folder);
+    if (!fs.existsSync(archive)) {
+        return;
+    }
+    for (const file of await fs.promises.readdir(archive)) {
+        const range = _suffixToTimestamp(file);
+        if (range && range.to !== null && range.to < dtlimit.getTime()) {
+            try {
+                await fs.promises.unlink(path.join(archive, file));
+                if (callbackRemoved) {
+                    callbackRemoved(file);
+                }
+            } catch (err) {
+                if (callbackError) {
+                    callbackError(`daqstorage.checkRetention remove file ${file} failed! ${err}`);
+                }
+            }
+        }
+    }
+    archiveLists.delete(archive);
+}
+
+function _getDateTimeSuffix(dt) {
+    var yyyy = dt.getFullYear();
+    var mm = dt.getMonth() + 1;
+    var dd = dt.getDate();
+    if (dd < 10) {
+        dd = '0' + dd;
+    }
+    if (mm < 10) {
+        mm = '0' + mm;
+    }
+    var HH = dt.getHours();
+    var MM = dt.getMinutes();
+    var SS = dt.getSeconds();
+    if (HH < 10) {
+        HH = '0' + HH;
+    }
+    if (MM < 10) {
+        MM = '0' + MM;
+    }
+    if (SS < 10) {
+        SS = '0' + SS;
+    }
+    return '' + yyyy + mm + dd + HH + MM + SS;
 }
 
 function _suffixToTimestamp(file) {

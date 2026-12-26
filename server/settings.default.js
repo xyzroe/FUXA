@@ -50,6 +50,11 @@ module.exports = {
     // Default: 24 Hours (1 Day), 0 is disabled only 1 DB file
     daqTokenizer: 24,
 
+    // DAQ SQLite: values per device kept in memory while the database can't be written (slow or
+    // full disk). If it is reached the oldest values are discarded and an error is logged
+    // Default: 250000
+    // daqQueueLimit: 250000,
+
     // Devices: stale-read watchdog. A device that stays connected while its reads stop
     // advancing (e.g. a PLC that keeps the link open but times out every request) is
     // disconnected and reconnected with backoff, and quarantined (up to 5min) if it persists.

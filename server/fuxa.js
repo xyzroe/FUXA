@@ -33,6 +33,9 @@ module.exports = {
             logger.info('FUXA stopped!');
         })
     },
+    closeStorage: function () {
+        return runtime.daqStorage.close();
+    },
 
     version: getVersion,
     get httpApi() { return api.apiApp },
