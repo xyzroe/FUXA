@@ -22,6 +22,10 @@ const PROP_PRESENT_VALUE = 85;
 const PROP_OBJECT_NAME = 77;
 const OBJECT_TYPE_DEVICE = 8;
 const HUB_LOG_INTERVAL_MS = 60000;
+const ANALOG_TYPES = [0, 1, 2];            // AI AO AV: PRESENT_VALUE is REAL
+const BINARY_TYPES = [3, 4, 5];            // BI BO BV: ENUMERATED
+const MULTISTATE_TYPES = [13, 14, 19];     // MSI MSO MSV: Unsigned
+const COMMANDABLE_TYPES = [1, 2, 4, 5, 14, 19]; // objects with a priority array (AV/BV optionally)
 
 function BACNETclient(_data, _logger, _events, _runtime) {
 
@@ -43,6 +47,7 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     var varsValue = {};                 // Signale to send to frontend { id, type, value }
     var requestItemsMap = {};           // deviceId -> { object 'type-instance': [Tags that use the object] }
     var objectsMapToRead = {};          // deviceId -> [{type, instance}]
+    var writeErrors = {};               // last write failure per Tag id
     var lastTimestampValue;             // Last Timestamp of real values read
     var overloading = 0;                // Overloading counter to mange the break connection
     var pollCycle = 0;                  // Polling cycle number, an abandoned cycle sends nothing more
@@ -344,35 +349,58 @@ function BACNETclient(_data, _logger, _events, _runtime) {
     }
 
     /**
-     * Set Tag value, used to set value from frontend
+     * Set Tag value, used to set value from frontend.
+     * Empty value (null, undefined, '') writes NULL = relinquish the priority slot (commandable objects only).
+     * Priority from tag.options.priority (1-16, default 16). On failure returns false and the reason
+     * is kept for getWriteError(tagId), so the runtime can report it to the client.
      */
     this.setValue = async function (tagId, value) {
-        if (data.tags[tagId]) {
-            var obj = _parseObjectId(data.tags[tagId].address);
-            if (!obj) {
-                logger.error(`'${data.name}' _writeProperty error! tag ${tagId} has an invalid address '${data.tags[tagId].address}'`);
-                return false;
-            }
-            value = await deviceUtils.tagRawCalculator(value, data.tags[tagId], runtime);
-            const device = devices[data.tags[tagId].memaddress];
-            const address = device ? _getDeviceAddress(device) : null;
-            if (!address) {
-                logger.error(`'${data.name}' _writeProperty error! device ${data.tags[tagId].memaddress} not discovered`);
-                return false;
-            }
-            return _writeProperty(address, obj, value).then(result => {
-                logger.info(`'${data.name}' setValue(${tagId}, ${result})`, true, true);
-                return true;
-            }, reason => {
-                if (reason && reason.stack) {
-                    logger.error(`'${data.name}' _writeProperty error! ${reason.stack}`);
-                } else {
-                    logger.error(`'${data.name}' _writeProperty error! ${reason}`);
-                }
-                return false;
-            });
+        const tag = data.tags[tagId];
+        if (!tag) {
+            return false;
         }
-        return false;
+        delete writeErrors[tagId];
+        const fail = (msg) => {
+            writeErrors[tagId] = msg;
+            logger.error(`'${data.name}' _writeProperty error! tag '${tag.name || tagId}': ${msg}`);
+            return false;
+        };
+        var obj = _parseObjectId(tag.address);
+        if (!obj) {
+            return fail(`invalid address '${tag.address}'`);
+        }
+        obj = { type: parseInt(obj.type), instance: parseInt(obj.instance) };
+        let tvalue, priority;
+        try {
+            priority = _writePriority(tag);
+            if (!_isEmptyWrite(value)) {
+                value = await deviceUtils.tagRawCalculator(value, tag, runtime);
+            }
+            tvalue = _encodeWriteValue(obj.type, value);
+        } catch (err) {
+            return fail(err.message);
+        }
+        const device = devices[tag.memaddress];
+        const address = device ? _getDeviceAddress(device) : null;
+        if (!address) {
+            return fail(`device ${tag.memaddress} not discovered`);
+        }
+        return _writeProperty(address, obj, tvalue, priority).then(() => {
+            logger.info(`'${data.name}' setValue(${tagId}, ${tvalue.type === _appTag('NULL', 0) ? 'NULL' : tvalue.value} @${priority})`, true, true);
+            _refreshAfterWrite(tag.memaddress, address, obj);
+            return true;
+        }, reason => {
+            writeErrors[tagId] = String((reason && reason.message) || reason || 'write failed');
+            logger.error(`'${data.name}' _writeProperty error! ${(reason && reason.stack) || reason}`);
+            return false;
+        });
+    }
+
+    /**
+     * Reason of the last failed write of the Tag (null after a successful write)
+     */
+    this.getWriteError = function (tagId) {
+        return writeErrors[tagId] || null;
     }
 
     /**
@@ -751,30 +779,82 @@ function BACNETclient(_data, _logger, _events, _runtime) {
         });
     }
 
-    var _writeProperty = function(address, bacobj, value) {
-        var tvalue = {type: bacnet.enum.ApplicationTag.NULL, value: value};
-        bacobj.type = parseInt(bacobj.type);
-        bacobj.instance = parseInt(bacobj.instance);
-        if (bacobj.type === bacnet.enum.ObjectType.ANALOG_INPUT ||
-            bacobj.type === bacnet.enum.ObjectType.ANALOG_OUTPUT ||
-            bacobj.type === bacnet.enum.ObjectType.ANALOG_VALUE) {
-            tvalue.type = bacnet.enum.ApplicationTag.REAL;
-            tvalue.value = parseFloat(value);
-        } else if (bacobj.type === bacnet.enum.ObjectType.BINARY_INPUT ||
-            bacobj.type === bacnet.enum.ObjectType.BINARY_OUTPUT ||
-            bacobj.type === bacnet.enum.ObjectType.BINARY_VALUE ||
-            bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_INPUT ||
-            bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_OUTPUT ||
-            bacobj.type === bacnet.enum.ObjectType.MULTI_STATE_VALUE) {
-            tvalue.type = bacnet.enum.ApplicationTag.ENUMERATED;
-            tvalue.value = typeof value === 'boolean' ? Number(value) : parseInt(value);
+    var _appTag = function (name, fallback) {
+        const tags = bacnet && bacnet.enum && bacnet.enum.ApplicationTag;
+        return tags && tags[name] !== undefined ? tags[name] : fallback;
+    }
+
+    var _isEmptyWrite = function (value) {
+        return value === null || value === undefined || (typeof value === 'string' && value.trim() === '');
+    }
+
+    var _writePriority = function (tag) {
+        const p = tag.options && tag.options.priority;
+        if (_isEmptyWrite(p)) return 16;
+        const n = Number(p);
+        if (!Number.isInteger(n) || n < 1 || n > 16) {
+            throw new Error(`invalid write priority '${p}' (1-16)`);
         }
+        return n;
+    }
+
+    /**
+     * Encode the value with the application tag the object type expects for PRESENT_VALUE:
+     * analog = REAL, binary = ENUMERATED (0/1), multi-state = UNSIGNED (state >= 1), empty = NULL (relinquish)
+     */
+    var _encodeWriteValue = function (type, value) {
+        if (_isEmptyWrite(value)) {
+            if (!COMMANDABLE_TYPES.includes(type)) {
+                throw new Error('empty value (relinquish) is only allowed for commandable objects (AO, AV, BO, BV, MSO, MSV)');
+            }
+            return { type: _appTag('NULL', 0), value: null };
+        }
+        if (ANALOG_TYPES.includes(type)) {
+            const n = typeof value === 'number' ? value : Number(String(value).trim());
+            if (!Number.isFinite(n)) throw new Error(`invalid analog value '${value}'`);
+            return { type: _appTag('REAL', 4), value: n };
+        }
+        if (BINARY_TYPES.includes(type)) {
+            const v = typeof value === 'string' ? value.trim().toLowerCase() : value;
+            const map = { 'true': 1, 'false': 0, '1': 1, '0': 0 };
+            const n = (v === true || v === 1) ? 1 : (v === false || v === 0) ? 0 : map[v];
+            if (n === undefined) throw new Error(`invalid binary value '${value}' (0/1)`);
+            return { type: _appTag('ENUMERATED', 9), value: n };
+        }
+        if (MULTISTATE_TYPES.includes(type)) {
+            const n = typeof value === 'number' ? value : Number(String(value).trim());
+            if (!Number.isInteger(n) || n < 1) throw new Error(`invalid multi-state value '${value}' (integer >= 1)`);
+            return { type: _appTag('UNSIGNED_INTEGER', 2), value: n };
+        }
+        throw new Error(`write to object type ${type} is not supported`);
+    }
+
+    var _writeProperty = function(address, bacobj, tvalue, priority) {
         return deviceLimiter(_limitKey(address), () => new Promise((resolve, reject) => {
             if (!client) return reject(new Error('not connected'));
-            client.writeProperty(address, bacobj, bacnet.enum.PropertyIdentifier.PRESENT_VALUE, [tvalue], { priority: 16 }, (err) => {
+            client.writeProperty(address, bacobj, bacnet.enum.PropertyIdentifier.PRESENT_VALUE, [tvalue], { priority: priority || 16 }, (err) => {
                 err ? reject(err) : resolve();
             });
         }));
+    }
+
+    /**
+     * Read back PRESENT_VALUE after a write, so the client shows the value the device really took
+     * (a higher priority or a relinquish default may override it); errors are only logged.
+     */
+    var _refreshAfterWrite = function (deviceId, address, obj) {
+        if (!client || typeof client.readProperty !== 'function') return;
+        const gen = generation;
+        _readPropertyResponse(address, { type: obj.type, instance: obj.instance }, PROP_PRESENT_VALUE).then(async (v) => {
+            if (gen !== generation || !v || !Array.isArray(v.values)) return;
+            const first = v.values[0];
+            const raw = first && typeof first === 'object' && 'value' in first ? first.value : first;
+            await _updateVarsValue(deviceId, [{ address: _formatId(obj.type, obj.instance), rawValue: raw, type: obj.type }]);
+            lastTimestampValue = new Date().getTime();
+            _emitValues(varsValue);
+        }).catch(err => {
+            logger.warn(`'${data.name}' read after write failed ${obj.type}-${obj.instance}: ${err && err.message || err}`);
+        });
     }
 
     /**

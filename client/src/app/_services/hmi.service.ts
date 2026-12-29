@@ -275,6 +275,16 @@ export class HmiService {
                 this.onWriteUnauthorized.emit();
                 return;
             }
+            if (message.cmd === 'set-error') {
+                // the device refused the write: show the reason and resync the optimistic local value
+                const tag = this.projectService.getTagFromId(message.var?.id);
+                let msg = '';
+                this.translateService.get('msg.tag-write-error', { tag: tag?.name || message.var?.id, error: message.error })
+                    .subscribe((txt: string) => { msg = txt; });
+                this.toastr.error(msg, '', { timeOut: 6000, closeButton: true });
+                this.askDeviceValues();
+                return;
+            }
             const updateVariable = (id: string, value: any, timestamp: any, quality: any) => {
                 if (Utils.isNullOrUndefined(this.variables[id])) {
                     this.variables[id] = new Variable(id, null, null);

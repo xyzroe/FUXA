@@ -2135,6 +2135,7 @@
     "msg.text-name-exist": "Text name already exists!",
     "msg.texts-text-remove": "Would you like to remove Text '{{value}}'?",
     "msg.operation-unauthorized": "Operation Unauthorized!",
+    "msg.tag-write-error": "Write of {{tag}} failed: {{error}}",
     "msg.tags-read-unauthorized": "Read not authorized: {{tags}}",
     "msg.tags-write-unauthorized": "Write not authorized: {{tags}}",
     "msg.secret-code-required": "Secret code required to sign authentication tokens",
