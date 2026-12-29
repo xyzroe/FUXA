@@ -24,6 +24,7 @@ describe('BACnet multi-state objects', () => {
     };
     const ApplicationTag = {
         NULL: 0,
+        UNSIGNED_INTEGER: 2,
         REAL: 4,
         ENUMERATED: 9,
         ERROR: 12
@@ -110,11 +111,11 @@ describe('BACnet multi-state objects', () => {
         ]);
     });
 
-    for (const [name, type, expectedTag] of [
-        ['multi-state output', ObjectType.MULTI_STATE_OUTPUT, ApplicationTag.ENUMERATED],
-        ['multi-state value', ObjectType.MULTI_STATE_VALUE, ApplicationTag.ENUMERATED],
+    for (const [name, type, expectedTag, input = '2', expected = 2] of [
+        ['multi-state output', ObjectType.MULTI_STATE_OUTPUT, ApplicationTag.UNSIGNED_INTEGER],
+        ['multi-state value', ObjectType.MULTI_STATE_VALUE, ApplicationTag.UNSIGNED_INTEGER],
         ['analog output', ObjectType.ANALOG_OUTPUT, ApplicationTag.REAL],
-        ['binary output', ObjectType.BINARY_OUTPUT, ApplicationTag.ENUMERATED]
+        ['binary output', ObjectType.BINARY_OUTPUT, ApplicationTag.ENUMERATED, '1', 1]
     ]) {
         it(`encodes ${name} writes with the BACnet application tag`, async () => {
             const device = createDevice({
@@ -122,12 +123,12 @@ describe('BACnet multi-state objects', () => {
             });
             await device.connect();
 
-            assert.equal(await device.setValue('tag', '2'), true);
+            assert.equal(await device.setValue('tag', input), true);
             await new Promise(resolve => setImmediate(resolve));
 
             assert.equal(writes.length, 1);
             assert.equal(writes[0].property, PropertyIdentifier.PRESENT_VALUE);
-            assert.deepEqual(writes[0].values, [{ type: expectedTag, value: 2 }]);
+            assert.deepEqual(writes[0].values, [{ type: expectedTag, value: expected }]);
         });
     }
 

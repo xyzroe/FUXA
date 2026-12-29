@@ -446,6 +446,13 @@ function Device(data, runtime) {
     }
 
     /**
+     * Reason of the last failed write of the Tag, if the driver reports it (null otherwise)
+     */
+    this.getWriteError = function (id) {
+        return (comm && typeof comm.getWriteError === 'function') ? comm.getWriteError(id) : null;
+    }
+
+    /**
      * Call Device to return browser result Tags/Nodes (only OPCUA)
      */
     this.browse = function (path, callback) {

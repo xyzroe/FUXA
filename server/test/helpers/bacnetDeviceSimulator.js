@@ -15,6 +15,11 @@
  *   errorObjects: [instance, ...]     per-object error unknown-object in RPM / ReadProperty
  *   onRequest(info) -> undefined | 'drop' | 'malformed' (undecodable ACK) | {delay: ms}
  *   iAm: 'unicast' (default) | 'off' | 'broadcast' (sent to iAmBroadcastAddress)
+ * WriteProperty (PRESENT_VALUE) is stored per object and read back by ReadProperty / RPM:
+ *   writes: [{ objType, instance, prop, tag, value, priority }]   every accepted or refused request
+ *   writeErrors: { instance: [errorClass, errorCode] }            answer the write with this BACnet Error
+ *   strictTypes (default true)  wrong application tag -> Error property/invalid-data-type (2/9)
+ *   NULL relinquishes the slot: the value returns to relinquishDefault (default 0)
  * stats.maxRequestApdu / stats.maxResponseApdu record the largest APDUs seen.
  */
 
@@ -25,6 +30,13 @@ const PROP_OBJECT_NAME = 77;
 const PROP_PRESENT_VALUE = 85;
 const SVC_READ_PROPERTY = 0x0C;
 const SVC_READ_PROPERTY_MULTIPLE = 0x0E;
+const SVC_WRITE_PROPERTY = 0x0F;
+// application tag expected for PRESENT_VALUE: 4 REAL, 9 ENUMERATED, 2 UNSIGNED
+function pvTag(objType) { return [0, 1, 2].includes(objType) ? 4 : [3, 4, 5].includes(objType) ? 9 : [13, 14, 19].includes(objType) ? 2 : -1; }
+function encAppUnsigned(tagNo, v) {
+    const bytes = []; do { bytes.unshift(v & 0xFF); v = Math.floor(v / 256); } while (v > 0);
+    return Buffer.from([(tagNo << 4) | bytes.length, ...bytes]);
+}
 
 function encReal(v) { const b = Buffer.alloc(5); b[0] = 0x44; b.writeFloatBE(v, 1); return b; }
 
@@ -104,6 +116,52 @@ class BacnetDeviceSimulator {
         this.stats = { aborts: [], segmentAcks: [], serverBitAcks: 0, requests: 0, maxInFlight: 0,
             rpmRequests: 0, rpmObjects: [], readProperty: 0, rejects: 0, dropped: 0, maxRequestApdu: 0, maxResponseApdu: 0 };
         this.inFlight = 0;
+        this.writes = [];
+        this.writeErrors = o.writeErrors || {};
+        this.strictTypes = o.strictTypes !== false;
+        this.relinquishDefault = o.relinquishDefault || 0;
+        this.values = new Map();
+    }
+
+    _encPv(objType, instance) {
+        const key = `${objType}-${instance}`;
+        if (!this.values.has(key)) return encReal(instance + 0.5);
+        const v = this.values.get(key), t = pvTag(objType);
+        if (t === 9) return encAppUnsigned(9, v);
+        if (t === 2) return encAppUnsigned(2, v);
+        return encReal(v);
+    }
+
+    _onWrite(apdu, r) {
+        const invokeId = apdu[2];
+        let off = 4;
+        if (apdu[off] !== 0x0C) return this._reject(invokeId, 4, r);
+        const oid = apdu.readUInt32BE(off + 1); off += 5;
+        const objType = oid >>> 22, instance = oid & 0x3FFFFF;
+        const plen = apdu[off] & 0x07; let prop = 0;
+        for (let i = 1; i <= plen; i++) prop = prop * 256 + apdu[off + i];
+        off += 1 + plen;
+        if ((apdu[off] & 0xF8) === 0x28) off += 1 + (apdu[off] & 0x07);   // array index
+        if (apdu[off] !== 0x3E) return this._reject(invokeId, 4, r);
+        off++;
+        const b = apdu[off], tag = b >> 4, len = b & 0x07;
+        let value = null;
+        if (tag === 4) value = apdu.readFloatBE(off + 1);
+        else if (tag === 2 || tag === 9) { value = 0; for (let i = 1; i <= len; i++) value = value * 256 + apdu[off + i]; }
+        off += 1 + (tag === 0 ? 0 : len);
+        if (apdu[off] === 0x3F) off++;
+        let priority = null;
+        if ((apdu[off] & 0xF8) === 0x48) priority = apdu[off + 1];
+        const w = { objType, instance, prop, tag, value, priority };
+        this.writes.push(w);
+        const err = this.writeErrors[instance];
+        if (err) return this._send(Buffer.from([0x50, invokeId, SVC_WRITE_PROPERTY, 0x91, err[0], 0x91, err[1]]), r);
+        if (prop !== PROP_PRESENT_VALUE) return this._send(Buffer.from([0x50, invokeId, SVC_WRITE_PROPERTY, 0x91, 2, 0x91, 40]), r);
+        if (this.strictTypes && tag !== 0 && tag !== pvTag(objType)) {
+            return this._send(Buffer.from([0x50, invokeId, SVC_WRITE_PROPERTY, 0x91, 2, 0x91, 9]), r); // invalid-data-type
+        }
+        this.values.set(`${objType}-${instance}`, tag === 0 ? this.relinquishDefault : value);
+        this._send(Buffer.from([0x20, invokeId, SVC_WRITE_PROPERTY]), r);   // SimpleACK
     }
 
     start(port) {
@@ -194,7 +252,7 @@ class BacnetDeviceSimulator {
                 if (p.arrayIndex !== undefined) parts.push(encUnsigned(0x38, p.arrayIndex));
                 const known = !this.errorObjects.has(sp.instance);
                 let val = null;
-                if (known && p.prop === PROP_PRESENT_VALUE) val = encReal(sp.instance + 0.5);
+                if (known && p.prop === PROP_PRESENT_VALUE) val = this._encPv(sp.objType, sp.instance);
                 else if (known && p.prop === PROP_OBJECT_NAME) val = encCharString(`AI_${sp.objType}_${sp.instance}`);
                 if (val) parts.push(Buffer.from([0x4E]), val, Buffer.from([0x4F]));
                 else parts.push(Buffer.from([0x5E, 0x91, known ? 2 : 1, 0x91, known ? 32 : 31, 0x5F]));
@@ -212,6 +270,7 @@ class BacnetDeviceSimulator {
     _handleConfirmed(apdu, r) {
         const invokeId = apdu[2], service = apdu[3];
         if (service === SVC_READ_PROPERTY_MULTIPLE) return this._onRpm(apdu, r);
+        if (service === SVC_WRITE_PROPERTY) return this._onWrite(apdu, r);
         if (service !== SVC_READ_PROPERTY) return this._reject(invokeId, 9, r);
         this.stats.readProperty++;
         this.stats.requests++;
@@ -238,7 +297,7 @@ class BacnetDeviceSimulator {
             done();
             return this._send(Buffer.from([0x50, invokeId, 0x0C, 0x91, 1, 0x91, 31]), r); // object/unknown-object
         } else if (rp.prop === PROP_PRESENT_VALUE) {
-            values = encReal(rp.instance + 0.5);
+            values = this._encPv(rp.objType, rp.instance);
         } else if (rp.prop === PROP_OBJECT_NAME) {
             values = encCharString(`AI_${rp.objType}_${rp.instance}`);
         } else {

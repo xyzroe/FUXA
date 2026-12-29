@@ -512,8 +512,16 @@ async function setDeviceValue(deviceid, sigid, value, fnc) {
         return false;
     }
     if (activeDevices[deviceid]) {
-        await activeDevices[deviceid].setValue(sigid, value, fnc);
+        return await activeDevices[deviceid].setValue(sigid, value, fnc);
     }
+}
+
+/**
+ * Reason of the last failed write of the Tag (drivers that report it, e.g. BACnet), null otherwise
+ */
+function getDeviceWriteError(deviceid, sigid) {
+    const dev = activeDevices[deviceid];
+    return (dev && typeof dev.getWriteError === 'function') ? dev.getWriteError(sigid) : null;
 }
 
 /**
@@ -654,6 +662,7 @@ var devices = module.exports = {
     getDeviceValue: getDeviceValue,
     getTagValue: getTagValue,
     setTagValue: setTagValue,
+    getDeviceWriteError: getDeviceWriteError,
     setDeviceValue: setDeviceValue,
     getDeviceIdFromTag: getDeviceIdFromTag,
     browseDevice: browseDevice,

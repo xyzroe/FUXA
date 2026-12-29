@@ -221,7 +221,15 @@ function init(_io, _api, _settings, _log, eventsMain) {
                         return;
                     }
                     // permission already checked: no user context, to not propagate it to the driver timers/events
-                    devices.setDeviceValue(message.var.source, message.var.id, message.var.value, message.fnc);
+                    const target = message.var;
+                    Promise.resolve(devices.setDeviceValue(target.source, target.id, target.value, message.fnc)).then((ok) => {
+                        if (ok !== false) return;
+                        const error = typeof devices.getDeviceWriteError === 'function' ? devices.getDeviceWriteError(target.source, target.id) : null;
+                        if (error) {
+                            // tell the writer why the device refused it (e.g. BACnet error class/code)
+                            socket.emit(Events.IoEventTypes.DEVICE_VALUES, { cmd: 'set-error', var: { id: target.id, source: target.source, value: target.value }, error: String(error) });
+                        }
+                    }).catch((err) => logger.error(`${Events.IoEventTypes.DEVICE_VALUES}: ${err}`));
                 }
             } catch (err) {
                 logger.error(`${Events.IoEventTypes.DEVICE_VALUES}: ${err}`);
